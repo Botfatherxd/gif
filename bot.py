@@ -1,0 +1,3542 @@
+"""Гифтовая — @GiftovayaBot. Бот бесплатных Telegram-подарков (aiogram 3 + SQLite)."""
+import asyncio
+import html
+import json
+import logging
+import os
+import random
+import re
+import secrets
+import time
+from types import SimpleNamespace
+from urllib.parse import quote
+
+import aiosqlite
+from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.filters import Command, CommandObject, CommandStart, Filter
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.types import (CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup,
+                           InputMediaAnimation, InputMediaPhoto, InputMediaVideo, Message)
+from aiogram.utils.text_decorations import html_decoration
+
+try:  # локально можно держать .env, на bothost он не нужен
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
+
+# Токен берётся ТОЛЬКО из переменной окружения BOT_TOKEN (на bothost.ru — в панели)
+TOKEN = (os.getenv("BOT_TOKEN") or os.getenv("TOKEN") or "").strip()
+if not TOKEN:
+    raise SystemExit("Не задана переменная окружения BOT_TOKEN (добавьте её в панели bothost.ru)")
+ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "aqrip").lstrip("@").lower()
+DEFAULT_CHANNEL = os.getenv("MAIN_CHANNEL", "@Giftavaya")
+
+RNG = random.SystemRandom()
+DB: aiosqlite.Connection = None
+KV: dict = {}
+ADMINS: set = set()        # id админа (@aqrip) подхватывается автоматически
+MODS_IDS: set = set()      # id модераторов
+MOD_NAMES: set = set()     # username модераторов (если id ещё неизвестен)
+BANNED: set = set()
+BOT = None
+BOT_USERNAME = "GiftovayaBot"
+BUSY: set = set()
+
+_orig_answer = CallbackQuery.answer
+
+
+async def _safe_answer(self, *a, **kw):
+    try:
+        return await _orig_answer(self, *a, **kw)
+    except TelegramBadRequest:
+        return None
+
+
+CallbackQuery.answer = _safe_answer
+
+
+# ═════════════════════════ утилиты ═════════════════════════
+def esc(s):
+    return html.escape(str(s), quote=False)
+
+
+def plain(s):
+    return html.unescape(re.sub(r"<[^>]+>", "", s or "")).strip()
+
+
+def fmt(c):
+    return f"{c / 100:.2f}".rstrip("0").rstrip(".")
+
+
+def parse(s):
+    return int(round(float(str(s).replace(",", ".").strip()) * 100))
+
+
+def clean_html(m):
+    """Текст сообщения админа → безопасный HTML. Форматирование отбрасывается
+    (оно настраивается отдельно в «Стиле»), сохраняются только премиум-эмодзи."""
+    txt = m.text if m.text is not None else (m.caption or "")
+    ents = m.entities if m.text is not None else m.caption_entities
+    ents = [e for e in (ents or []) if e.type == "custom_emoji"]
+    return html_decoration.unparse(txt, ents)
+
+
+# ═════════════════════════ База данных ═════════════════════════
+SCHEMA = """
+create table if not exists users(id integer primary key, username text, balance integer default 0,
+  ref_by integer, ref_earned integer default 0, tasks_done integer default 0, joined integer,
+  ref_paid integer default 0, is_premium integer default 0, banned integer default 0,
+  verified integer default 0, sub_ok integer default 1, unsub_pen integer default 0,
+  last_sub_check integer default 0, pending text);
+create table if not exists kv(k text primary key, v text);
+create table if not exists tasks(id integer primary key autoincrement, title text, descr text,
+  reward integer, kind text, chat text, url text, active integer default 1,
+  hold_h real default 0, penalty integer default 0);
+create table if not exists task_done(user_id integer, task_id integer, done_ts integer default 0,
+  status text default 'ok', primary key(user_id, task_id));
+create table if not exists task_skip(user_id integer, task_id integer, primary key(user_id, task_id));
+create table if not exists submissions(id integer primary key autoincrement, task_id integer, user_id integer,
+  media_type text, file_id text, status text default 'pending', reason text, ts integer);
+create table if not exists giveaways(id integer primary key autoincrement, title text, prize integer,
+  winners integer, end_ts integer, chats text, min_tasks integer default 0, min_refs integer default 0,
+  status text default 'active');
+create table if not exists gw_members(gw_id integer, user_id integer, primary key(gw_id, user_id));
+create table if not exists withdrawals(id integer primary key autoincrement, user_id integer, amount integer,
+  status text default 'pending', ts integer, note text, reason text, bonus_pct integer default 0);
+create table if not exists cases(id integer primary key autoincrement, title text, price integer, active integer default 1);
+create table if not exists case_items(id integer primary key autoincrement, case_id integer, title text,
+  kind text, value integer default 0, weight real);
+create table if not exists checks(code text primary key, creator integer default 0, kind text, amount integer,
+  max_act integer, used integer default 0, password text, photo text, title text, active integer default 1);
+create table if not exists check_use(code text, user_id integer, primary key(code, user_id));
+create table if not exists adv(user_id integer primary key, bet integer, stage integer default 0,
+  hp integer, mult integer default 0, bonus integer default 0, extra text);
+create table if not exists ledger(id integer primary key autoincrement, ts integer, user_id integer, src text, amount integer);
+create table if not exists logs(id integer primary key autoincrement, ts integer, user_id integer, event text, details text);
+create table if not exists mods(id integer primary key autoincrement, user_id integer, username text, added integer);
+create table if not exists promos(code text primary key, amount integer, max_act integer, used integer default 0,
+  active integer default 1, creator integer default 0, ts integer);
+create table if not exists promo_use(code text, user_id integer, primary key(code, user_id));
+create table if not exists reviews(id integer primary key autoincrement, user_id integer, wd_id integer, stars integer, ts integer);
+"""
+
+# столбцы, которых может не быть в базе от старых версий
+COLUMNS = {
+    "users": {"ref_paid": "integer default 0", "is_premium": "integer default 0", "banned": "integer default 0",
+              "verified": "integer default 0", "sub_ok": "integer default 1", "unsub_pen": "integer default 0",
+              "last_sub_check": "integer default 0", "pending": "text"},
+    "tasks": {"hold_h": "real default 0", "penalty": "integer default 0"},
+    "task_done": {"done_ts": "integer default 0", "status": "text default 'ok'"},
+    "withdrawals": {"note": "text", "reason": "text", "bonus_pct": "integer default 0"},
+    "adv": {"extra": "text"},
+}
+
+
+async def fetchall(sql, args=()):
+    async with DB.execute(sql, args) as c:
+        return await c.fetchall()
+
+
+async def fetchone(sql, args=()):
+    async with DB.execute(sql, args) as c:
+        return await c.fetchone()
+
+
+async def run(sql, args=()):
+    cur = await DB.execute(sql, args)
+    await DB.commit()
+    return cur
+
+
+async def migrate():
+    await DB.executescript(SCHEMA)
+    for table, cols in COLUMNS.items():
+        have = {r["name"] for r in await fetchall(f"pragma table_info({table})")}
+        for col, decl in cols.items():
+            if col not in have:
+                await DB.execute(f"alter table {table} add column {col} {decl}")
+    await DB.commit()
+
+
+async def set_kv(k, v):
+    KV[k] = v
+    await run("insert into kv(k,v) values(?,?) on conflict(k) do update set v=excluded.v", (k, v))
+
+
+async def del_kv(k):
+    KV.pop(k, None)
+    await run("delete from kv where k=?", (k,))
+
+
+# ═════════════════════════ Настройки ═════════════════════════
+# ключ: (название, значение по умолчанию, тип: num | int | bool | text)
+SETTINGS = {
+    "sub_required": ("Обязательная подписка на канал (1/0)", "1", "bool"),
+    "main_channel": ("Главный канал (@username)", DEFAULT_CHANNEL, "text"),
+    "main_penalty": ("Штраф за отписку от канала, ⭐", "1", "num"),
+    "captcha": ("Капча при входе (1/0)", "1", "bool"),
+    "ref_percent": ("Реф. процент от заработка друга, %", "25", "num"),
+    "ref_bonus": ("Бонус за друга, ⭐", "0.3", "num"),
+    "ref_bonus_premium": ("Бонус за друга с Telegram Premium, ⭐", "1", "num"),
+    "ref_bonus_after_task": ("Платить бонус после 1-го задания друга (1/0)", "1", "bool"),
+    "welcome_bonus": ("Бонус за старт, ⭐", "0", "num"),
+    "min_withdraw": ("Минимум для вывода, ⭐", "15", "num"),
+    "protect_phrase": ("Фраза в описании профиля для бонуса", "Под защитой @GiftovayaBot", "text"),
+    "protect_bonus": ("Бонус к выплате за фразу, %", "10", "num"),
+    "reward_min": ("Мин. награда за задание, ⭐", "0.2", "num"),
+    "reward_max": ("Макс. награда за задание, ⭐", "3", "num"),
+    "game_min": ("Приключение: мин. ставка, ⭐", "0.5", "num"),
+    "game_bets": ("Приключение: кнопки ставок (через запятую)", "0.5,1,2,5", "text"),
+    "game_chance": ("Приключение: базовый шанс атаки, %", "50", "num"),
+    "adv_hp": ("Приключение: сердец", "2", "int"),
+    "adv_sneak_p": ("Приключение: шанс «обойти», %", "80", "num"),
+    "adv_sneak_gain": ("Приключение: прирост за «обойти»", "0.3", "num"),
+    "adv_search_p": ("Приключение: шанс «искать», %", "70", "num"),
+    "adv_search_bonus": ("Приключение: бонус к атаке за поиск, %", "10", "int"),
+    "adv_max_bonus": ("Приключение: макс. бонус к атаке, %", "30", "int"),
+    "adv_shop_cost": ("Приключение: цена у эльфа (в множителе)", "0.2", "num"),
+    "check_min": ("Мин. сумма чека пользователя, ⭐", "3", "num"),
+    "promo_mod_max": ("Макс. сумма промокода от модератора (всего), ⭐", "10", "num"),
+    "support_url": ("Ссылка поддержки (https://t.me/...) «-» убрать", "", "text"),
+    "case_item_fmt": ("Формат строки приза в кейсе", "• {title} — {chance}%", "text"),
+    "log_live": ("Присылать ВСЕ логи в чат (1/0)", "0", "bool"),
+    "log_big": ("Крупный выигрыш для лога, ⭐", "20", "num"),
+    "abuse_refs_hour": ("Тревога: рефералов в час от одного человека", "8", "int"),
+}
+
+
+def S(k):
+    return KV.get(k) or SETTINGS[k][1]
+
+
+def SN(k):
+    """Настройка-сумма в сотых долях звезды."""
+    return parse(S(k))
+
+
+def main_channel():
+    return S("main_channel")
+
+
+# ═════════════════════════ Тексты экранов ═════════════════════════
+# Формат: 1-я строка — заголовок, дальше основной блок, после строки --- — подпись.
+# Оформление (жирный / курсив / цитата) задаётся отдельно в админке («🎨 Стиль»).
+SCREENS = {
+    "menu": ("Главное меню",
+             "🎁 Гифтовая — бесплатные подарки Telegram\n"
+             "Выполняй задания, приглашай друзей, открывай кейсы и отправляйся в новогоднее приключение.\n\n"
+             "💰 Баланс: {balance} ⭐\n---\nВыбери раздел ниже 👇"),
+    "task_view": ("Задание",
+                  "Задание: {title}\nОписание: {descr}\n\n🎁 Награда: {reward} ⭐{hold}\n---\n{hint}"),
+    "task_shot": ("Задание: просьба прислать скриншот",
+                  "📸 Ручная проверка\nОтправьте видео / фото, где видно выполненное условие.\n"
+                  "Модератор проверит вашу заявку в течение 1 - 2 часов."),
+    "task_sent": ("Задание: скриншот отправлен",
+                  "✅ Заявка отправлена\nМодератор проверит её в течение 1 - 2 часов.\n---\nМы сообщим о результате в этом чате."),
+    "task_done": ("Задание: выполнено", "✅ Задание выполнено\n+{reward} ⭐ уже на балансе{hold}\n---\nСледующее задание уже ждёт тебя 👇"),
+    "task_none": ("Задания: список пуст",
+                  "🎉 Заданий пока нет\nТы выполнил или пропустил все доступные задания.\n---\nЗагляни позже — мы регулярно добавляем новые!"),
+    "profile": ("Профиль",
+                "👤 Профиль\n🆔 ID: {id}\n💰 Баланс: {balance} ⭐\n✅ Выполнено заданий: {done}\n"
+                "👥 Друзей: {refs} (с Premium: {refs_prem})\n🎁 Доход с рефералов: {ref_earned} ⭐\n\n"
+                "🔗 Твоя ссылка:\n{link}\n---\nЗа каждого друга: {ref_bonus} ⭐ (с Premium: {ref_bonus_premium} ⭐) "
+                "и {percent}% от его заработка"),
+    "withdraw": ("Выводы",
+                 "💸 Вывод звёзд\n💰 Баланс: {balance} ⭐\n📉 Минимум: {min} ⭐\n\n"
+                 "🛡 Хочешь +{bonus}% к выплате? Добавь в описание профиля фразу:\n{protect}\n---\n"
+                 "Бонус проверяется автоматически при создании заявки."),
+    "promo": ("Промокод", "🎟 Промокод\nОтправь промокод одним сообщением и получи звёзды на баланс!\n---\nПромокоды мы публикуем в нашем канале."),
+    "support": ("Поддержка", "🆘 Поддержка\nВозник вопрос или проблема? Напиши нам — поможем!\n---\nОбычно отвечаем в течение нескольких часов."),
+    "game": ("Приключение: старт",
+             "🎄 Новогоднее приключение\nПройди сказочный путь: сражайся со снеговиками, выбирай подарки, "
+             "отвечай на загадки Деда Мороза и победи Гринча!\n\n"
+             "❤️ Сердец: {hp} • ⚔️ Базовый шанс атаки: {chance}%\n💰 Баланс: {balance} ⭐\n---\n"
+             "Выбери ставку. Забрать выигрыш можно в любой момент!"),
+    "adv_stage": ("Приключение: этап",
+                  "🎄 Этап {stage}/{total}: {name}\n{note}{event}\n\n{hearts}   🎯 Бонус к атаке: +{bonus}%\n"
+                  "💰 Ставка: {bet} ⭐ • 📈 x{mult} → {prize} ⭐\n---\nЧто делаешь?"),
+    "game_win": ("Приключение: победа", "{note}🏆 Ты забрал добычу: +{prize} ⭐\nСтавка была {bet} ⭐\n💰 Баланс: {balance} ⭐"),
+    "game_lose": ("Приключение: поражение", "{note}💀 Приключение окончено\nСтавка {bet} ⭐ потеряна.\n💰 Баланс: {balance} ⭐"),
+    "cases": ("Кейсы", "📦 Кейсы\nОткрывай кейсы и забирай призы!\n\n💰 Баланс: {balance} ⭐\n---\nВыбери кейс 👇"),
+    "case_view": ("Кейс: карточка", "📦 {title}\n💎 Цена: {price} ⭐\n\n{descr}🎯 Что может выпасть:\n{items}"),
+    "case_open": ("Кейс: анимация (заголовок)", "🎰 Открываем {title}…"),
+    "case_win_stars": ("Кейс: выигрыш звёзд", "🎉 Выигрыш: {prize}\n+{value} ⭐ уже на балансе!\n\n💰 Баланс: {balance} ⭐"),
+    "case_win_gift": ("Кейс: выигрыш подарка", "🎉 Выигрыш: {prize}\nЗаявка на выдачу отправлена администратору!\n\n💰 Баланс: {balance} ⭐"),
+    "case_none": ("Кейс: пусто", "💨 {prize}\nНа этот раз не повезло…\n\n💰 Баланс: {balance} ⭐"),
+    "checks": ("Чеки",
+               "🧾 Чеки\nСоздай чек, чтобы отправить звёзды другу, или активируй чужой.\n\n"
+               "📉 Минимальная сумма чека: {min} ⭐\n💰 Баланс: {balance} ⭐"),
+    "giveaways": ("Розыгрыши", "🎉 Розыгрыши\nВыбери розыгрыш и участвуй!"),
+    "gw_view": ("Розыгрыш: карточка",
+                "🎉 {title}\n🏆 Приз: {prize} ⭐ × {winners} победителей\n⏰ До: {end} МСК\n\n"
+                "📋 Условия:\n{conditions}\n\n👥 Участников: {n}"),
+    "gate": ("Обязательная подписка",
+             "📢 Обязательная подписка\nЧтобы пользоваться ботом, подпишись на наш канал {channel}.\n---\n"
+             "Проверка идёт автоматически — подпишись и подожди пару секунд ⏱"),
+    "captcha": ("Капча", "🤖 Быстрая проверка\nРеши пример: {expr} = ?\n---\nНажми на правильный ответ"),
+    "paused": ("Пауза бота", "🛠 Технический перерыв\nБот временно на паузе. Скоро вернёмся!"),
+    "review": ("Отзыв после выплаты", "⭐ Оцените выплату\nВаша заявка выполнена! Как всё прошло?\n---\nНажмите на звезду — чем дальше, тем выше оценка."),
+    "review_done": ("Отзыв: спасибо", "💛 Спасибо за оценку!\nВаша оценка: {stars}"),
+}
+# экраны, которые редактируются «на месте» — медиа к ним не подключается
+NO_MEDIA = {"adv_stage", "game_win", "game_lose", "case_open", "case_win_stars", "case_win_gift", "case_none",
+            "review", "review_done", "captcha", "task_done", "task_sent", "task_shot"}
+
+
+# ═════════════════════════ Стиль (оформление отдельно от текста) ═════════════════════════
+DEFAULT_STYLE = {"title": "b", "body": "b", "footer": "i", "quote": "1"}
+STYLE_CYCLE = ["b", "i", "bi", "n"]
+STYLE_NAMES = {"b": "жирный", "i": "курсив", "bi": "жирный курсив", "n": "обычный"}
+QUOTE_NAMES = {"0": "нет", "1": "цитата", "2": "сворачиваемая цитата"}
+
+
+def stget(key, part):
+    v = KV.get(f"st:{key}:{part}")
+    if v is None:
+        v = KV.get(f"style_{part}") or DEFAULT_STYLE[part]
+    return v
+
+
+def wrapst(h, st):
+    if not h:
+        return h
+    return {"b": f"<b>{h}</b>", "i": f"<i>{h}</i>", "bi": f"<b><i>{h}</i></b>"}.get(st, h)
+
+
+def style_text(key, raw):
+    main, _, footer = raw.partition("\n---\n")
+    lines = main.strip("\n").split("\n")
+    title, body = lines[0], "\n".join(lines[1:]).strip("\n")
+    out = [wrapst(title, stget(key, "title"))]
+    if body.strip():
+        b = wrapst(body, stget(key, "body"))
+        q = stget(key, "quote")
+        if q == "1":
+            b = f"<blockquote>{b}</blockquote>"
+        elif q == "2":
+            b = f"<blockquote expandable>{b}</blockquote>"
+        out.append(b)
+    if footer.strip():
+        out.append(wrapst(footer.strip(), stget(key, "footer")))
+    return "\n\n".join(out)
+
+
+def render(key, **kw):
+    """Текст экрана: шаблон (из админки или по умолчанию) + переменные + оформление."""
+    raw = KV.get(f"text:{key}") or SCREENS[key][1]
+    for k, v in kw.items():
+        raw = raw.replace("{" + k + "}", str(v))
+    return style_text(key, raw)
+
+
+def bold(text):
+    return f"<b>{text}</b>"
+
+
+# ═════════════════════════ Кнопки ═════════════════════════
+BUTTONS = {
+    "tasks": "📋 Задания", "profile": "👤 Профиль", "withdraw": "💸 Выводы", "support": "🆘 Поддержка",
+    "game": "🎄 Приключение", "giveaways": "🎉 Розыгрыши", "cases": "📦 Кейсы", "checks": "🧾 Чеки",
+    "back": "⬅️ Назад", "adm": "⚙️", "dyn": "•",
+    "go": "🔗 Ссылка", "promo": "🎟 Промокод", "check": "✅ Проверить", "skip": "⏭ Пропустить", "reset_skips": "🔄 Показать пропущенные",
+    "share": "📤 Пригласить друзей", "wd_do": "💸 Вывести", "cancel": "❌ Отмена", "write": "✉️ Написать в поддержку",
+    "atk": "⚔️ Атаковать ({p}%)", "sneak": "🛡 Обойти ({p}%)", "search": "🔍 Искать снаряжение ({p}%)",
+    "cash": "💰 Забрать {prize} ⭐", "again_game": "🔁 Заново ({bet} ⭐)", "bet_custom": "✍️ Своя ставка",
+    "box": "🎁 Подарок {n}", "buy_potion": "🧪 Зелье +1 ❤️ (−{cost})", "buy_gear": "🛠 Снаряжение +{b}% (−{cost})",
+    "elf_pass": "🚶 Пройти мимо", "channel": "📢 Канал {n}", "join": "🎟 Участвовать",
+    "open_case": "🔓 Открыть за {price} ⭐", "again_case": "🔁 Ещё раз ({price} ⭐)", "all_cases": "📦 Все кейсы",
+    "ck_activate": "✅ Активировать", "ck_new": "➕ Создать чек", "ck_my": "📜 Мои чеки", "ck_act": "🎟 Активировать чек",
+    "ck_del": "🗑 Удалить и вернуть остаток", "sub_go": "📢 Подписаться", "sub_check": "✅ Проверить подписку",
+}
+DEFAULT_BSTYLE = {"check": "success", "sub_check": "success", "ck_activate": "success", "join": "success"}
+
+
+def B(name, cb=None, url=None, label=None, st=None, **fkw):
+    """Кнопка. По умолчанию синяя (style=primary). Название, эмодзи и цвет меняются в админке."""
+    if label is None:
+        label = KV.get(f"btn:{name}") or BUTTONS.get(name, name)
+        for k, v in fkw.items():
+            label = label.replace("{" + k + "}", str(v))
+    kw = {"text": label}
+    if cb:
+        kw["callback_data"] = cb
+    if url:
+        kw["url"] = url
+    style = st or KV.get(f"bstyle:{name}") or DEFAULT_BSTYLE.get(name, "primary")
+    if style in ("primary", "success", "danger"):
+        kw["style"] = style
+    em = KV.get(f"bemoji:{name}")
+    if em:
+        kw["icon_custom_emoji_id"] = em
+    return InlineKeyboardButton(**kw)
+
+
+def KB(rows):
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def K(rows):
+    """Быстрая клавиатура для админки: [(текст, callback | https-ссылка[, стиль])]."""
+    out = []
+    for row in rows:
+        r = []
+        for it in row:
+            t, cb = it[0], it[1]
+            st = it[2] if len(it) > 2 else None
+            r.append(B("adm", url=cb, label=t, st=st) if cb.startswith("http") else B("adm", cb, label=t, st=st))
+        out.append(r)
+    return KB(out)
+
+
+# ═════════════════════════ Медиа (фото / видео / гиф) ═════════════════════════
+def get_media(key):
+    v = KV.get(f"media:{key}")
+    if v and ":" in v:
+        t, fid = v.split(":", 1)
+        return t, fid
+    p = KV.get(f"photo:{key}")
+    return ("photo", p) if p else (None, None)
+
+
+async def set_media(key, mt, fid):
+    await del_kv(f"photo:{key}")
+    await set_kv(f"media:{key}", f"{mt}:{fid}")
+
+
+async def del_media(key):
+    await del_kv(f"photo:{key}")
+    await del_kv(f"media:{key}")
+
+
+def extract_media(m):
+    if m.photo:
+        return "photo", m.photo[-1].file_id
+    if m.animation:
+        return "animation", m.animation.file_id
+    if m.video:
+        return "video", m.video.file_id
+    return None, None
+
+
+def has_media(msg):
+    return bool(msg.photo or msg.video or msg.animation)
+
+
+def input_media(mt, fid, caption):
+    cls = {"photo": InputMediaPhoto, "video": InputMediaVideo, "animation": InputMediaAnimation}[mt]
+    return cls(media=fid, caption=caption, parse_mode=ParseMode.HTML)
+
+
+async def send_media(bot, chat_id, mt, fid, caption=None, kb=None):
+    fn = {"photo": bot.send_photo, "video": bot.send_video, "animation": bot.send_animation}[mt]
+    return await fn(chat_id, fid, caption=caption, reply_markup=kb)
+
+
+async def send_screen(bot, chat_id, key, text, kb):
+    mt, fid = get_media(key)
+    if not mt:
+        return await bot.send_message(chat_id, text, reply_markup=kb)
+    if len(plain(text)) > 1000:
+        await send_media(bot, chat_id, mt, fid)
+        return await bot.send_message(chat_id, text, reply_markup=kb)
+    return await send_media(bot, chat_id, mt, fid, text, kb)
+
+
+async def show(ev, key, text, kb):
+    """Показывает экран (с медиа, если оно задано админом). Для callback — правит сообщение на месте."""
+    mt, fid = get_media(key)
+    bot = ev.bot
+    if isinstance(ev, CallbackQuery):
+        msg = ev.message
+        hm = has_media(msg)
+        try:
+            if not mt and not hm:
+                await msg.edit_text(text, reply_markup=kb)
+                return
+            if mt and hm and len(plain(text)) <= 1000:
+                await msg.edit_media(input_media(mt, fid, text), reply_markup=kb)
+                return
+        except TelegramBadRequest as e:
+            if "not modified" in str(e):
+                return
+        try:
+            await msg.delete()
+        except Exception:
+            pass
+        chat_id = msg.chat.id
+    else:
+        chat_id = ev.chat.id
+    await send_screen(bot, chat_id, key, text, kb)
+
+
+async def safe_edit(msg, text, kb=None):
+    try:
+        await msg.edit_text(text, reply_markup=kb)
+    except Exception:
+        pass
+
+
+async def warn(ev, text):
+    if isinstance(ev, CallbackQuery):
+        await ev.answer(text, show_alert=True)
+    else:
+        await ev.answer(text)
+
+
+class Ctx:
+    """Лёгкая «обёртка» чата — чтобы вызывать разделы бота без сообщения/кнопки."""
+
+    def __init__(self, bot, chat_id, uid):
+        self.bot = bot
+        self.chat = SimpleNamespace(id=chat_id)
+        self.from_user = SimpleNamespace(id=uid, username=None, full_name="")
+
+    async def answer(self, text, **kw):
+        return await self.bot.send_message(self.chat.id, text, **kw)
+
+
+class St(StatesGroup):
+    text = State()
+    media = State()
+    btn = State()
+    task = State()
+    taskedit = State()
+    gw = State()
+    setting = State()
+    wd = State()
+    bet = State()
+    case = State()
+    chk = State()
+    chkuser = State()
+    chkpwd = State()
+    chkact = State()
+    shot = State()
+    reason = State()
+    finduser = State()
+    adjust = State()
+    stages = State()
+    mods = State()
+    post = State()
+    pbtn = State()
+    promo = State()
+    promonew = State()
+
+
+# ═════════════════════════ Роли, логи, баланс ═════════════════════════
+usr = Router()
+mod = Router()   # админ + модераторы
+adm = Router()   # только админ
+
+
+def is_admin_user(u):
+    return bool(u) and (u.id in ADMINS or (u.username or "").lower() == ADMIN_USERNAME)
+
+
+def is_staff_user(u):
+    if not u:
+        return False
+    return is_admin_user(u) or u.id in MODS_IDS or (u.username or "").lower() in MOD_NAMES
+
+
+def staff_ids():
+    return set(ADMINS) | set(MODS_IDS)
+
+
+class IsAdmin(Filter):
+    async def __call__(self, ev) -> bool:
+        return is_admin_user(ev.from_user)
+
+
+class IsStaff(Filter):
+    async def __call__(self, ev) -> bool:
+        return is_staff_user(ev.from_user)
+
+
+mod.message.filter(IsStaff())
+mod.callback_query.filter(IsStaff())
+adm.message.filter(IsAdmin())
+adm.callback_query.filter(IsAdmin())
+
+
+async def observe(u):
+    uname = (u.username or "").lower()
+    if uname == ADMIN_USERNAME and u.id not in ADMINS:
+        ADMINS.add(u.id)
+        await set_kv("admin_id", str(u.id))
+    if uname and uname in MOD_NAMES and u.id not in MODS_IDS:
+        MODS_IDS.add(u.id)
+        MOD_NAMES.discard(uname)
+        await run("update mods set user_id=? where lower(username)=?", (u.id, uname))
+
+
+async def load_mods():
+    MODS_IDS.clear()
+    MOD_NAMES.clear()
+    for r in await fetchall("select * from mods"):
+        if r["user_id"]:
+            MODS_IDS.add(r["user_id"])
+        elif r["username"]:
+            MOD_NAMES.add(r["username"].lower())
+
+
+async def log(event, uid=None, details="", important=False):
+    """Пишет событие в БД; важные (или все, если log_live=1) дублирует админу в чат."""
+    await run("insert into logs(ts,user_id,event,details) values(?,?,?,?)", (int(time.time()), uid, event, details))
+    if BOT and (important or S("log_live") == "1"):
+        text = f"📜 <b>{event}</b>" + (f"\n👤 <code>{uid}</code>" if uid else "") + (f"\n{details}" if details else "")
+        for a in ADMINS:
+            try:
+                await BOT.send_message(a, text, disable_notification=not important)
+            except Exception:
+                pass
+
+
+async def notify_staff(text, kb=None, media=None, silent=False):
+    for a in staff_ids():
+        try:
+            if media:
+                await send_media(BOT, a, media[0], media[1], text, kb)
+            else:
+                await BOT.send_message(a, text, reply_markup=kb, disable_notification=silent)
+        except Exception:
+            pass
+
+
+async def balance_of(uid):
+    r = await fetchone("select balance from users where id=?", (uid,))
+    return r["balance"] if r else 0
+
+
+async def ledger(uid, src, amount):
+    await run("insert into ledger(ts,user_id,src,amount) values(?,?,?,?)", (int(time.time()), uid, src, amount))
+
+
+async def debit(uid, amount, src):
+    await run("update users set balance=balance-? where id=?", (amount, uid))
+    await ledger(uid, src, -amount)
+
+
+async def credit(bot, uid, amount, task=False, commission=False, src="misc"):
+    await run("update users set balance=balance+?, tasks_done=tasks_done+? where id=?", (amount, 1 if task else 0, uid))
+    await ledger(uid, src, amount)
+    if task and S("ref_bonus_after_task") == "1":
+        await ref_bonus(bot, uid)
+    if not commission:
+        return
+    u = await fetchone("select ref_by from users where id=?", (uid,))
+    if u and u["ref_by"]:
+        com = int(amount * float(S("ref_percent")) / 100)
+        if com > 0:
+            await run("update users set balance=balance+?, ref_earned=ref_earned+? where id=?", (com, com, u["ref_by"]))
+            await ledger(u["ref_by"], "ref", com)
+            try:
+                await bot.send_message(u["ref_by"], bold(f"👥 Реферальный бонус: +{fmt(com)} ⭐"))
+            except Exception:
+                pass
+
+
+async def ref_bonus(bot, uid):
+    """Разовый бонус рефереру за друга. За друга с Telegram Premium — больше."""
+    u = await fetchone("select ref_by, ref_paid, is_premium from users where id=?", (uid,))
+    if not u or not u["ref_by"] or u["ref_paid"]:
+        return
+    cur = await run("update users set ref_paid=1 where id=? and ref_paid=0", (uid,))
+    if cur.rowcount == 0:
+        return
+    amt = SN("ref_bonus_premium") if u["is_premium"] else SN("ref_bonus")
+    if amt <= 0:
+        return
+    await run("update users set balance=balance+?, ref_earned=ref_earned+? where id=?", (amt, amt, u["ref_by"]))
+    await ledger(u["ref_by"], "ref_bonus", amt)
+    try:
+        who = "с Telegram Premium ⭐ " if u["is_premium"] else ""
+        await bot.send_message(u["ref_by"], bold(f"👥 Друг {who}выполнил первое задание: +{fmt(amt)} ⭐"))
+    except Exception:
+        pass
+
+
+async def risk_summary(uid):
+    u = await fetchone("select * from users where id=?", (uid,))
+    if not u:
+        return ""
+    refs = await fetchone("select count(*) n, coalesce(sum(is_premium),0) p from users where ref_by=?", (uid,))
+    src = await fetchall("select src, sum(amount) s from ledger where user_id=? group by src", (uid,))
+    days = (int(time.time()) - (u["joined"] or int(time.time()))) // 86400
+    parts = ", ".join(f"{r['src']}: {fmt(r['s'])}" for r in src) or "—"
+    return (f"🔎 <b>Анти-абьюз</b>\nВ боте: {days} дн. • Premium: {'да' if u['is_premium'] else 'нет'} • "
+            f"username: {'есть' if u['username'] else 'нет'}\nЗаданий: {u['tasks_done']} • Друзей: {refs['n']} "
+            f"(Premium: {refs['p']})\nДоход по источникам (⭐): {parts}")
+
+
+# ═════════════════════════ Подписка на канал + капча ═════════════════════════
+SUBCACHE: dict = {}
+AUTO: set = set()
+CAP: dict = {}
+
+# 50 заготовок для капчи
+CAPTCHA = [
+    "9+12", "7+8", "14+5", "6+19", "11+14", "8+8", "13+9", "5+17", "10+15", "4+26", "18+7", "2+29", "16+6", "12+12",
+    "9+9", "3+28", "21+4",
+    "3-3", "15-6", "20-7", "18-9", "25-8", "14-5", "30-12", "19-4", "27-10", "16-7", "12-3", "40-15", "33-11", "22-9",
+    "17-8", "50-25", "9-4",
+    "6*2", "4*5", "3*7", "8*3", "5*5", "9*2", "7*4", "6*6", "2*12", "3*9", "5*8", "4*7", "10*3", "8*2", "9*3", "7*5",
+]
+
+
+def cap_solve(expr):
+    a, op, b = re.match(r"(\d+)([+\-*])(\d+)", expr).groups()
+    a, b = int(a), int(b)
+    return a + b if op == "+" else a - b if op == "-" else a * b
+
+
+async def member_status(bot, chat, uid):
+    """True — подписан, False — не подписан, None — не удалось проверить (бот не админ и т.п.)."""
+    try:
+        cid = int(chat) if str(chat).lstrip("-").isdigit() else chat
+        m = await bot.get_chat_member(cid, uid)
+        if m.status == "restricted":
+            return bool(getattr(m, "is_member", False))
+        return m.status in ("member", "administrator", "creator")
+    except Exception:
+        return None
+
+
+async def is_member(bot, chat, uid):
+    return await member_status(bot, chat, uid) is True
+
+
+async def check_main_sub(bot, uid, fresh=False):
+    if S("sub_required") != "1":
+        return True
+    now = time.time()
+    t = SUBCACHE.get(uid)
+    if not fresh and t and t > now - 120:
+        return True
+    st = await member_status(bot, main_channel(), uid)
+    if st is False:
+        SUBCACHE.pop(uid, None)
+        return False
+    SUBCACHE[uid] = now   # True или None (не удалось проверить — не блокируем людей)
+    return True
+
+
+async def apply_unsub_penalty(bot, uid):
+    cur = await run("update users set sub_ok=0, unsub_pen=1 where id=? and verified=1 and unsub_pen=0", (uid,))
+    if cur.rowcount == 0:
+        return
+    amt = SN("main_penalty")
+    if amt > 0:
+        await debit(uid, amt, "penalty")
+    await log("Отписка от канала", uid, f"штраф {fmt(amt)} ⭐", important=False)
+    try:
+        await bot.send_message(uid, bold(f"⚠️ Вы отписались от {esc(main_channel())}.\nШтраф: −{fmt(amt)} ⭐\n"
+                                         "Подпишитесь снова, чтобы продолжить пользоваться ботом."))
+    except Exception:
+        pass
+
+
+def menu_kb():
+    return KB([[B("tasks", "tasks")],
+               [B("profile", "profile"), B("withdraw", "withdraw")],
+               [B("game", "game"), B("cases", "cases")],
+               [B("giveaways", "gw"), B("support", "support")]])
+
+
+async def send_menu(bot, chat_id, uid):
+    await send_screen(bot, chat_id, "menu", render("menu", balance=fmt(await balance_of(uid))), menu_kb())
+
+
+async def send_gate(bot, chat_id, uid):
+    if uid in AUTO:
+        return
+    ch = main_channel()
+    kb = KB([[B("sub_go", url="https://t.me/" + ch.lstrip("@"))], [B("sub_check", "gate:check")]])
+    msg = await send_screen(bot, chat_id, "gate", render("gate", channel=esc(ch)), kb)
+    AUTO.add(uid)
+    asyncio.create_task(auto_sub_check(bot, chat_id, msg.message_id, uid))
+
+
+async def auto_sub_check(bot, chat_id, mid, uid):
+    """Автопроверка подписки: каждые 2 секунды в течение 30 секунд."""
+    try:
+        for _ in range(15):
+            await asyncio.sleep(2)
+            if uid not in AUTO:
+                return
+            if await check_main_sub(bot, uid, fresh=True):
+                try:
+                    await bot.delete_message(chat_id, mid)
+                except Exception:
+                    pass
+                AUTO.discard(uid)
+                await after_gate(bot, chat_id, uid)
+                return
+        if uid in AUTO:
+            await bot.send_message(chat_id, bold("⏱ Автопроверка завершена.\nПодпишитесь на канал и нажмите «Проверить подписку»."))
+    except Exception:
+        logging.exception("auto_sub_check")
+    finally:
+        AUTO.discard(uid)
+
+
+async def send_captcha(bot, chat_id, uid, edit_msg=None, note=""):
+    expr = RNG.choice(CAPTCHA)
+    ans = cap_solve(expr)
+    CAP[uid] = ans
+    opts = {ans}
+    while len(opts) < 4:
+        opts.add(max(0, ans + RNG.choice([-10, -5, -3, -2, -1, 1, 2, 3, 5, 10])))
+    opts = list(opts)
+    RNG.shuffle(opts)
+    kb = KB([[B("dyn", f"cap:{o}", label=str(o)) for o in opts]])
+    text = note + render("captcha", expr=expr.replace("*", "×"))
+    if edit_msg:
+        await safe_edit(edit_msg, text, kb)
+    else:
+        await bot.send_message(chat_id, text, reply_markup=kb)
+
+
+async def after_gate(bot, chat_id, uid):
+    await run("update users set sub_ok=1, unsub_pen=0 where id=?", (uid,))
+    u = await fetchone("select verified from users where id=?", (uid,))
+    if S("captcha") == "1" and not (u and u["verified"]):
+        await send_captcha(bot, chat_id, uid)
+    else:
+        await enter(bot, chat_id, uid)
+
+
+async def mark_verified(bot, uid):
+    """Первое успешное прохождение входа: бонус за старт, уведомление рефереру, анти-абьюз."""
+    cur = await run("update users set verified=1 where id=? and verified=0", (uid,))
+    if cur.rowcount == 0:
+        return
+    u = await fetchone("select * from users where id=?", (uid,))
+    bonus = SN("welcome_bonus")
+    if bonus:
+        await credit(bot, uid, bonus, src="bonus")
+    await log("Новый пользователь", uid, f"@{esc(u['username'] or '—')} • Premium: {'да' if u['is_premium'] else 'нет'} "
+                                          f"• реф: {u['ref_by'] or '—'}")
+    ref = u["ref_by"]
+    if ref:
+        try:
+            await bot.send_message(ref, bold("👥 По вашей ссылке зарегистрировался новый друг"
+                                             + (" с Telegram Premium ⭐" if u["is_premium"] else "") + "!"))
+        except Exception:
+            pass
+        if S("ref_bonus_after_task") != "1":
+            await ref_bonus(bot, uid)
+        n = (await fetchone("select count(*) n from users where ref_by=? and joined>=?", (ref, int(time.time()) - 3600)))["n"]
+        if n >= int(float(S("abuse_refs_hour"))):
+            await log("⚠️ Подозрение на накрутку рефералов", ref, f"{n} новых рефералов за час", important=True)
+
+
+async def enter(bot, chat_id, uid):
+    await mark_verified(bot, uid)
+    await send_menu(bot, chat_id, uid)
+    u = await fetchone("select pending from users where id=?", (uid,))
+    if u and u["pending"]:
+        await run("update users set pending=null where id=?", (uid,))
+        await handle_arg(bot, chat_id, uid, u["pending"])
+
+
+async def handle_arg(bot, chat_id, uid, arg):
+    if arg.startswith("chk_"):
+        await show_check(bot, chat_id, arg[4:])
+    elif arg.startswith("go_") and arg[3:] in GO:
+        await GO[arg[3:]](Ctx(bot, chat_id, uid))
+
+
+async def register(u, args):
+    prem = 1 if getattr(u, "is_premium", None) else 0
+    pending = args if args and (args.startswith("chk_") or args.startswith("go_")) else None
+    if await fetchone("select id from users where id=?", (u.id,)):
+        await run("update users set username=?, is_premium=? where id=?", (u.username, prem, u.id))
+        if pending:
+            await run("update users set pending=? where id=?", (pending, u.id))
+        return
+    ref = None
+    if args and args.startswith("ref_"):
+        try:
+            ref = int(args[4:])
+        except ValueError:
+            ref = None
+        if ref == u.id or not await fetchone("select id from users where id=?", (ref,)):
+            ref = None
+    await run("insert into users(id,username,ref_by,joined,is_premium,pending,sub_ok) values(?,?,?,?,?,?,1)",
+              (u.id, u.username, ref, int(time.time()), prem, pending))
+
+
+class GateMW(BaseMiddleware):
+    """Бан → пауза → регистрация → обязательная подписка → капча."""
+
+    async def __call__(self, handler, event, data):
+        u = data.get("event_from_user")
+        if not u or u.is_bot:
+            return await handler(event, data)
+        bot = event.bot
+        is_cb = isinstance(event, CallbackQuery)
+        msg = event.message if is_cb else event
+        chat_id = msg.chat.id if msg else u.id
+        await observe(u)
+        args = None
+        if not is_cb and event.text and event.text.startswith("/start"):
+            parts = event.text.split(maxsplit=1)
+            args = parts[1].strip() if len(parts) > 1 else None
+        await register(u, args)
+        if u.id in BANNED and not is_admin_user(u):
+            if is_cb:
+                await event.answer("⛔ Доступ ограничен", show_alert=True)
+            else:
+                await event.answer(bold("⛔ Доступ ограничен"))
+            return None
+        if is_staff_user(u):
+            return await handler(event, data)
+        if KV.get("paused") == "1":
+            if is_cb:
+                await event.answer("🛠 Бот на паузе", show_alert=True)
+            else:
+                await event.answer(render("paused"))
+            return None
+        cb = event.data if is_cb else ""
+        if cb == "gate:check":
+            return await handler(event, data)
+        if not await check_main_sub(bot, u.id):
+            await apply_unsub_penalty(bot, u.id)
+            await send_gate(bot, chat_id, u.id)
+            if is_cb:
+                await event.answer()
+            return None
+        row = await fetchone("select verified from users where id=?", (u.id,))
+        if not row["verified"]:
+            if S("captcha") == "1":
+                if cb.startswith("cap:"):
+                    return await handler(event, data)
+                await send_captcha(bot, chat_id, u.id)
+                if is_cb:
+                    await event.answer()
+                return None
+            await mark_verified(bot, u.id)
+        return await handler(event, data)
+
+
+# ═════════════════════════ Пользователь: общее ═════════════════════════
+def uid_of(ev):
+    return ev.from_user.id
+
+
+def chat_of(ev):
+    return ev.message.chat.id if isinstance(ev, CallbackQuery) else ev.chat.id
+
+
+def parse_chat(s):
+    """'@name' | '-100123|https://t.me/+invite' → (chat, url)."""
+    s = s.strip()
+    if "|" in s:
+        a, b = s.split("|", 1)
+        return a.strip(), b.strip()
+    if s.startswith("@"):
+        return s, "https://t.me/" + s[1:]
+    return s, None
+
+
+@usr.message(CommandStart())
+async def cmd_start(m: Message, command: CommandObject, state: FSMContext):
+    await state.clear()
+    await run("update users set pending=null where id=?", (m.from_user.id,))
+    await send_menu(m.bot, m.chat.id, m.from_user.id)
+    if command.args:
+        await handle_arg(m.bot, m.chat.id, m.from_user.id, command.args)
+
+
+@usr.callback_query(F.data == "home")
+async def cb_home(c: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await c.answer()
+    await show(c, "menu", render("menu", balance=fmt(await balance_of(c.from_user.id))), menu_kb())
+
+
+@usr.callback_query(F.data == "gate:check")
+async def cb_gate_check(c: CallbackQuery):
+    uid = c.from_user.id
+    if not await check_main_sub(c.bot, uid, fresh=True):
+        return await c.answer("❌ Вы ещё не подписаны на канал", show_alert=True)
+    await c.answer("✅ Подписка подтверждена!")
+    AUTO.discard(uid)
+    try:
+        await c.message.delete()
+    except Exception:
+        pass
+    await after_gate(c.bot, c.message.chat.id, uid)
+
+
+@usr.callback_query(F.data.startswith("cap:"))
+async def cb_cap(c: CallbackQuery):
+    uid = c.from_user.id
+    u = await fetchone("select verified from users where id=?", (uid,))
+    if u and u["verified"]:
+        return await c.answer()
+    if CAP.get(uid) is None or str(CAP[uid]) != c.data[4:]:
+        await c.answer("❌ Неверно")
+        return await send_captcha(c.bot, c.message.chat.id, uid, edit_msg=c.message, note="❌ Неверно, попробуйте ещё раз\n\n")
+    CAP.pop(uid, None)
+    await c.answer("✅ Верно!")
+    try:
+        await c.message.delete()
+    except Exception:
+        pass
+    await enter(c.bot, c.message.chat.id, uid)
+
+
+@usr.callback_query(F.data.startswith("pop:"))
+async def cb_pop(c: CallbackQuery):
+    await c.answer(KV.get(c.data) or "…", show_alert=True)
+
+
+# ═════════════════════════ Задания (по одному, новым сообщением) ═════════════════════════
+async def next_task(uid):
+    return await fetchone(
+        "select * from tasks where active=1 "
+        "and id not in (select task_id from task_done where user_id=?) "
+        "and id not in (select task_id from task_skip where user_id=?) "
+        "and id not in (select task_id from submissions where user_id=? and status='pending') order by id limit 1",
+        (uid, uid, uid))
+
+
+def task_text(t):
+    hold = ""
+    if t["kind"] == "sub" and t["hold_h"]:
+        hold = f"\n⏳ Оставайся подписанным {t['hold_h']:g} ч. (иначе штраф {fmt(t['penalty'])} ⭐)"
+    hint = {"manual": "Нажми «Проверить» и отправь скриншот.", "sub": "Подпишись на канал и нажми «Проверить».",
+            "link": "Перейди по ссылке и нажми «Проверить»."}.get(t["kind"], "")
+    return render("task_view", title=t["title"], descr=t["descr"] or "—", reward=fmt(t["reward"]), hold=hold, hint=hint)
+
+
+async def send_task(bot, chat_id, uid):
+    t = await next_task(uid)
+    if not t:
+        sk = await fetchone("select count(*) n from task_skip s join tasks t on t.id=s.task_id "
+                            "where s.user_id=? and t.active=1 and s.task_id not in "
+                            "(select task_id from task_done where user_id=?)", (uid, uid))
+        rows = [[B("reset_skips", "tskips:reset")]] if sk["n"] else []
+        rows.append([B("back", "home")])
+        return await send_screen(bot, chat_id, "task_none", render("task_none"), KB(rows))
+    url = t["url"] or (parse_chat(t["chat"])[1] if t["chat"] else None)
+    first = ([B("go", url=url)] if url else []) + [B("check", f"tchk:{t['id']}")]
+    await send_screen(bot, chat_id, "task_view", task_text(t), KB([first, [B("skip", f"tskip:{t['id']}")]]))
+
+
+async def sec_tasks(ev):
+    await send_task(ev.bot, chat_of(ev), uid_of(ev))
+
+
+@usr.callback_query(F.data == "tasks")
+async def cb_tasks(c: CallbackQuery):
+    await c.answer()
+    await sec_tasks(c)
+
+
+@usr.callback_query(F.data == "tskips:reset")
+async def cb_tskips(c: CallbackQuery):
+    await c.answer()
+    await run("delete from task_skip where user_id=?", (c.from_user.id,))
+    try:
+        await c.message.delete()
+    except Exception:
+        pass
+    await sec_tasks(c)
+
+
+@usr.callback_query(F.data.startswith("tskip:"))
+async def cb_tskip(c: CallbackQuery):
+    await c.answer()
+    await run("insert or ignore into task_skip(user_id,task_id) values(?,?)", (c.from_user.id, int(c.data[6:])))
+    try:
+        await c.message.delete()
+    except Exception:
+        pass
+    await sec_tasks(c)
+
+
+async def complete_task(bot, uid, t):
+    holding = t["kind"] == "sub" and (t["hold_h"] or 0) > 0
+    cur = await run("insert or ignore into task_done(user_id,task_id,done_ts,status) values(?,?,?,?)",
+                    (uid, t["id"], int(time.time()), "holding" if holding else "ok"))
+    if cur.rowcount == 0:
+        return False
+    await credit(bot, uid, t["reward"], task=True, commission=True, src="task")
+    await log("Задание выполнено", uid, f"#{t['id']} +{fmt(t['reward'])} ⭐")
+    return True
+
+
+@usr.callback_query(F.data.startswith("tchk:"))
+async def cb_tchk(c: CallbackQuery, state: FSMContext):
+    uid = c.from_user.id
+    t = await fetchone("select * from tasks where id=? and active=1", (int(c.data[5:]),))
+    if not t:
+        return await c.answer("Задание недоступно", show_alert=True)
+    if await fetchone("select 1 from task_done where user_id=? and task_id=?", (uid, t["id"])):
+        return await c.answer("Уже выполнено", show_alert=True)
+    if t["kind"] == "manual":
+        if await fetchone("select 1 from submissions where user_id=? and task_id=? and status='pending'", (uid, t["id"])):
+            return await c.answer("⏳ Ваша заявка уже на проверке", show_alert=True)
+        await c.answer()
+        await state.set_state(St.shot)
+        await state.update_data(tid=t["id"])
+        return await c.message.answer(render("task_shot"), reply_markup=KB([[B("cancel", "home")]]))
+    if t["kind"] == "sub" and not await is_member(c.bot, parse_chat(t["chat"])[0], uid):
+        return await c.answer("❌ Вы ещё не подписались", show_alert=True)
+    if not await complete_task(c.bot, uid, t):
+        return await c.answer("Уже выполнено", show_alert=True)
+    await c.answer(f"✅ +{fmt(t['reward'])} ⭐")
+    hold = f"\n⏳ Не отписывайся {t['hold_h']:g} ч., иначе штраф {fmt(t['penalty'])} ⭐" if t["kind"] == "sub" and t["hold_h"] else ""
+    await safe_edit(c.message, render("task_done", reward=fmt(t["reward"]), hold=hold))
+    await sec_tasks(c)
+
+
+@usr.message(St.shot, F.photo | F.video)
+async def msg_shot(m: Message, state: FSMContext):
+    uid = m.from_user.id
+    tid = (await state.get_data())["tid"]
+    await state.clear()
+    t = await fetchone("select * from tasks where id=? and active=1", (tid,))
+    if not t:
+        return await m.answer(bold("Задание недоступно"), reply_markup=menu_kb())
+    if await fetchone("select 1 from submissions where user_id=? and task_id=? and status='pending'", (uid, tid)):
+        return await m.answer(bold("⏳ Ваша заявка уже на проверке"), reply_markup=menu_kb())
+    mt, fid = extract_media(m)
+    cur = await run("insert into submissions(task_id,user_id,media_type,file_id,ts) values(?,?,?,?,?)",
+                    (tid, uid, mt, fid, int(time.time())))
+    sid = cur.lastrowid
+    name = f"@{m.from_user.username}" if m.from_user.username else m.from_user.full_name
+    await log("Заявка на проверку", uid, f"#{sid} • задание #{tid}")
+    cap = (f"📸 <b>Заявка #{sid}</b>\nЗадание: {esc(plain(t['title']))} (+{fmt(t['reward'])} ⭐)\n"
+           f"👤 <a href=\"tg://user?id={uid}\">{esc(name)}</a> (<code>{uid}</code>)")
+    await notify_staff(cap, K([[("✅ Принять", f"a:sb:ok:{sid}", "success"), ("❌ Отклонить", f"a:sb:no:{sid}", "danger")]]),
+                       media=(mt, fid))
+    await notify_staff(await risk_summary(uid), silent=True)
+    await m.answer(render("task_sent"), reply_markup=KB([[B("tasks", "tasks")], [B("back", "home")]]))
+
+
+@usr.message(St.shot)
+async def msg_shot_bad(m: Message):
+    await m.answer(bold("Отправьте именно фото или видео, где видно выполненное условие."))
+
+
+# ═════════════════════════ Профиль ═════════════════════════
+async def sec_profile(ev):
+    uid = uid_of(ev)
+    u = await fetchone("select * from users where id=?", (uid,))
+    refs = await fetchone("select count(*) n, coalesce(sum(is_premium),0) p from users where ref_by=?", (uid,))
+    link = f"https://t.me/{BOT_USERNAME}?start=ref_{uid}"
+    text = render("profile", id=f"<code>{uid}</code>", balance=fmt(u["balance"]), done=u["tasks_done"], refs=refs["n"],
+                  refs_prem=refs["p"], ref_earned=fmt(u["ref_earned"]), percent=S("ref_percent"),
+                  ref_bonus=S("ref_bonus"), ref_bonus_premium=S("ref_bonus_premium"), link=f"<code>{link}</code>")
+    share = f"https://t.me/share/url?url={quote(link)}&text={quote('Забирай бесплатные звёзды 🎁')}"
+    await show(ev, "profile", text, KB([[B("share", url=share)], [B("promo", "promo"), B("checks", "checks")], [B("back", "home")]]))
+
+
+@usr.callback_query(F.data == "profile")
+async def cb_profile(c: CallbackQuery):
+    await c.answer()
+    await sec_profile(c)
+
+
+# ═════════════════════════ Выводы ═════════════════════════
+async def sec_withdraw(ev):
+    text = render("withdraw", balance=fmt(await balance_of(uid_of(ev))), min=S("min_withdraw"),
+                  bonus=S("protect_bonus"), protect=f"<code>{esc(S('protect_phrase'))}</code>")
+    await show(ev, "withdraw", text, KB([[B("wd_do", "wd:new")], [B("back", "home")]]))
+
+
+@usr.callback_query(F.data == "withdraw")
+async def cb_withdraw(c: CallbackQuery):
+    await c.answer()
+    await sec_withdraw(c)
+
+
+@usr.callback_query(F.data == "wd:new")
+async def cb_wd_new(c: CallbackQuery, state: FSMContext):
+    bal, mn = await balance_of(c.from_user.id), SN("min_withdraw")
+    if bal < mn:
+        return await c.answer(f"Минимум для вывода — {fmt(mn)} ⭐. У вас {fmt(bal)} ⭐", show_alert=True)
+    await c.answer()
+    await state.set_state(St.wd)
+    await c.message.answer(bold(f"Введите сумму вывода (от {fmt(mn)} до {fmt(bal)} ⭐):"), reply_markup=KB([[B("cancel", "home")]]))
+
+
+async def bio_bonus(bot, uid):
+    """+N% к выплате, если в описании профиля есть защитная фраза."""
+    try:
+        bio = getattr(await bot.get_chat(uid), "bio", None) or ""
+    except Exception:
+        return 0
+    ph = S("protect_phrase").lower().strip()
+    return int(float(S("protect_bonus"))) if ph and ph in bio.lower() else 0
+
+
+async def gift_request(bot, user, amount, note):
+    """Подарок (мишка и т.п.) — заявка сразу уходит модераторам. Баланс не списывается."""
+    cur = await run("insert into withdrawals(user_id,amount,ts,note) values(?,?,?,?)", (user.id, amount, int(time.time()), note))
+    wid = cur.lastrowid
+    name = f"@{user.username}" if getattr(user, "username", None) else getattr(user, "full_name", "") or str(user.id)
+    await log("Заявка на подарок", user.id, f"#{wid} • {esc(note)}")
+    await notify_staff(f"🎁 <b>Заявка на подарок #{wid}</b>\n<a href=\"tg://user?id={user.id}\">{esc(name)}</a> "
+                       f"(<code>{user.id}</code>)\n{esc(note)}\nСтоимость: <b>{fmt(amount)} ⭐</b>\n\n{await risk_summary(user.id)}",
+                       K([[("✅ Выдано", f"a:wd:ok:{wid}", "success"), ("❌ Отклонить", f"a:wd:no:{wid}", "danger")]]))
+    return wid
+
+
+@usr.message(St.wd)
+async def msg_wd(m: Message, state: FSMContext):
+    try:
+        amt = parse(m.text)
+    except Exception:
+        return await m.answer(bold("Введите число, например 15"))
+    mn = SN("min_withdraw")
+    if amt < mn:
+        return await m.answer(bold(f"Минимум {fmt(mn)} ⭐"))
+    cur = await run("update users set balance=balance-? where id=? and balance>=?", (amt, m.from_user.id, amt))
+    if cur.rowcount == 0:
+        return await m.answer(bold("Недостаточно средств"))
+    await state.clear()
+    await ledger(m.from_user.id, "withdraw", -amt)
+    pct = await bio_bonus(m.bot, m.from_user.id)
+    cur = await run("insert into withdrawals(user_id,amount,ts,bonus_pct) values(?,?,?,?)",
+                    (m.from_user.id, amt, int(time.time()), pct))
+    wid = cur.lastrowid
+    total = amt + amt * pct // 100
+    name = f"@{m.from_user.username}" if m.from_user.username else m.from_user.full_name
+    await log("Заявка на вывод", m.from_user.id, f"#{wid} • {fmt(amt)} ⭐" + (f" (+{pct}%)" if pct else ""))
+    await notify_staff(f"💸 <b>Заявка #{wid}</b>\n<a href=\"tg://user?id={m.from_user.id}\">{esc(name)}</a> "
+                       f"(<code>{m.from_user.id}</code>)\nСписано: <b>{fmt(amt)} ⭐</b>\n"
+                       f"К выплате: <b>{fmt(total)} ⭐</b>" + (f" (🛡 +{pct}% за фразу в описании)" if pct else "")
+                       + f"\n\n{await risk_summary(m.from_user.id)}",
+                       K([[("✅ Выплачено", f"a:wd:ok:{wid}", "success"), ("❌ Отклонить", f"a:wd:no:{wid}", "danger")]]))
+    await m.answer(bold(f"✅ Заявка #{wid} на {fmt(amt)} ⭐ создана.") + "\n" +
+                   (f"🛡 Бонус +{pct}% применён: к выплате {fmt(total)} ⭐\n" if pct else "") +
+                   "<i>Ожидайте выплату — модератор проверит заявку.</i>", reply_markup=menu_kb())
+
+
+async def send_review(bot, uid, wid):
+    kb = KB([[B("dyn", f"rv:{wid}:{k}", label="⭐") for k in range(1, 6)]])
+    try:
+        await bot.send_message(uid, render("review"), reply_markup=kb)
+    except Exception:
+        pass
+
+
+@usr.callback_query(F.data.startswith("rv:"))
+async def cb_review(c: CallbackQuery):
+    _, wid, n = c.data.split(":")
+    n = int(n)
+    if not 1 <= n <= 5:
+        return await c.answer()
+    if await fetchone("select 1 from reviews where user_id=? and wd_id=?", (c.from_user.id, int(wid))):
+        return await c.answer("Вы уже оценили эту выплату", show_alert=True)
+    await run("insert into reviews(user_id,wd_id,stars,ts) values(?,?,?,?)", (c.from_user.id, int(wid), n, int(time.time())))
+    await log("Отзыв о выплате", c.from_user.id, f"заявка #{wid}: {'⭐' * n}")
+    await c.answer("Спасибо за оценку! 💛")
+    await safe_edit(c.message, render("review_done", stars="⭐" * n + "☆" * (5 - n)))
+
+
+# ═════════════════════════ Поддержка ═════════════════════════
+async def sec_support(ev):
+    rows = []
+    if S("support_url"):
+        rows.append([B("write", url=S("support_url"))])
+    rows.append([B("back", "home")])
+    await show(ev, "support", render("support"), KB(rows))
+
+
+@usr.callback_query(F.data == "support")
+async def cb_support(c: CallbackQuery):
+    await c.answer()
+    await sec_support(c)
+
+
+# ═════════════════════════ Новогоднее приключение ═════════════════════════
+# (тип, название, прирост множителя ×100, поправка к шансу атаки %, описание)
+# типы: fight — бой, boss — финальный бой, gift — выбор подарка, riddle — загадка Деда Мороза, elf — эльф-торговец
+STAGES = [
+    ("fight", "⛄ Злой снеговик", 50, 10, "На тропинке в заснеженном лесу тебя поджидает злой снеговик с ледяной метлой!"),
+    ("gift", "🎁 Подарки под ёлкой", 60, 0, "На поляне стоит огромная ёлка, а под ней — три подарка. Один с сюрпризом, но не все подарки добрые!"),
+    ("riddle", "🎅 Загадка Деда Мороза", 70, 0, "Дед Мороз преграждает путь и просит ответить на вопрос. Угадаешь — получишь волшебный мешок!"),
+    ("elf", "🧝 Эльф-торговец", 0, 0, "У костра сидит эльф и торгует волшебными товарами. Он берёт плату частью твоего множителя."),
+    ("boss", "👹 Гринч", 150, -15, "Гринч хочет украсть Новый год! Победи его, чтобы спасти праздник и забрать главный приз!"),
+]
+DEFAULT_STAGES = list(STAGES)
+RIDDLES = [
+    ("Кто приносит подарки на Новый год в России?", "Дед Мороз", "Баба Яга", "Кощей"),
+    ("Как зовут внучку Деда Мороза?", "Снегурочка", "Золушка", "Алёнушка"),
+    ("Какое дерево наряжают на Новый год?", "Ёлку", "Берёзу", "Дуб"),
+    ("Сколько ударов бьют куранты в полночь?", "12", "10", "24"),
+    ("Что лепят во дворе зимой?", "Снеговика", "Кактуса", "Дракона"),
+    ("На ком летает Санта-Клаус?", "На оленях", "На слонах", "На пингвинах"),
+    ("Какой месяц идёт после декабря?", "Январь", "Февраль", "Ноябрь"),
+    ("Сколько будет 2 + 2 × 2?", "6", "8", "4"),
+    ("Как называют зимние кристаллики, падающие с неба?", "Снежинки", "Лепестки", "Росинки"),
+    ("Что принято загадывать под бой курантов?", "Желание", "Пароль", "Диету"),
+    ("Какие фрукты — символ Нового года?", "Мандарины", "Бананы", "Арбузы"),
+    ("Какой напиток любят на Новый год дети?", "Какао", "Квас", "Рассол"),
+]
+
+
+def hp_max():
+    return max(1, int(float(S("adv_hp"))))
+
+
+def atk_p(stage, bonus):
+    mod_ = STAGES[min(stage, len(STAGES) - 1)][3]
+    return int(max(5, min(90, float(S("game_chance")) + mod_ + bonus)))
+
+
+def riddle_of(a):
+    try:
+        d = json.loads(a["extra"] or "")
+    except Exception:
+        return None
+    if not d:
+        return None
+    q, c, w1, w2 = RIDDLES[d["q"] % len(RIDDLES)]
+    opts = [c, w1, w2]
+    return q, [opts[i] for i in d["o"]], d["o"].index(0)
+
+
+async def prepare(uid):
+    """Готовит текущий этап (для загадки — выбирает вопрос и порядок ответов)."""
+    a = await fetchone("select * from adv where user_id=?", (uid,))
+    extra = ""
+    if STAGES[min(a["stage"], len(STAGES) - 1)][0] == "riddle":
+        o = [0, 1, 2]
+        RNG.shuffle(o)
+        extra = json.dumps({"q": RNG.randrange(len(RIDDLES)), "o": o})
+    await run("update adv set extra=? where user_id=?", (extra, uid))
+    return await fetchone("select * from adv where user_id=?", (uid,))
+
+
+def adv_text(a, note=""):
+    st = min(a["stage"], len(STAGES) - 1)
+    typ, name, _, _, ev = STAGES[st]
+    if typ == "riddle" and riddle_of(a):
+        ev += "\n\n❓ " + esc(riddle_of(a)[0])
+    if typ == "elf":
+        ev += f"\n\n🧪 Каждая покупка стоит {fmt(SN('adv_shop_cost'))} множителя."
+    prize = int(a["bet"] * a["mult"] / 100)
+    hearts = "❤️" * a["hp"] + "🖤" * max(0, hp_max() - a["hp"])
+    return render("adv_stage", stage=st + 1, total=len(STAGES), name=name, note=note, event=ev, hearts=hearts,
+                  bonus=a["bonus"], bet=fmt(a["bet"]), mult=f"{a['mult'] / 100:.2f}", prize=fmt(prize))
+
+
+def adv_kb(a):
+    st = min(a["stage"], len(STAGES) - 1)
+    typ = STAGES[st][0]
+    prize = int(a["bet"] * a["mult"] / 100)
+    if typ in ("fight", "boss"):
+        rows = [[B("atk", "adv:atk", p=atk_p(st, a["bonus"])), B("sneak", "adv:sneak", p=int(float(S("adv_sneak_p"))))],
+                [B("search", "adv:search", p=int(float(S("adv_search_p"))))]]
+    elif typ == "gift":
+        rows = [[B("box", f"adv:box:{i}", n=i + 1) for i in range(3)]]
+    elif typ == "riddle":
+        r = riddle_of(a)
+        rows = [[B("dyn", f"adv:ans:{i}", label=plain(o))] for i, o in enumerate(r[1])] if r else []
+    else:
+        cost = fmt(SN("adv_shop_cost"))
+        rows = [[B("buy_potion", "adv:buy:potion", cost=cost)],
+                [B("buy_gear", "adv:buy:gear", cost=cost, b=int(float(S("adv_search_bonus"))))],
+                [B("elf_pass", "adv:buy:pass")]]
+    if a["mult"] > 0:
+        rows.append([B("cash", "adv:cash", prize=fmt(prize))])
+    return KB(rows)
+
+
+async def adv_end(c, bet, prize, note=""):
+    uid = c.from_user.id
+    bal = await balance_of(uid)
+    await log("Приключение", uid, f"ставка {fmt(bet)} ⭐ → {fmt(prize)} ⭐", important=prize >= SN("log_big"))
+    key = "game_win" if prize > 0 else "game_lose"
+    kb = KB([[B("again_game", f"bet:{bet}", bet=fmt(bet))], [B("game", "game")], [B("back", "home")]])
+    await show(c, "adv_end", render(key, note=note, bet=fmt(bet), prize=fmt(prize), balance=fmt(bal)), kb)
+
+
+async def sec_game(ev):
+    a = await fetchone("select * from adv where user_id=?", (uid_of(ev),))
+    if a:
+        return await show(ev, "adv", adv_text(a, "▶️ Ты продолжаешь путь!\n\n"), adv_kb(a))
+    bal = await balance_of(uid_of(ev))
+    text = render("game", chance=S("game_chance"), balance=fmt(bal), min=S("game_min"), hp=hp_max())
+    bets = []
+    for x in S("game_bets").split(","):
+        try:
+            bets.append(parse(x))
+        except Exception:
+            pass
+    rows = [[B("dyn", f"bet:{b}", label=f"{fmt(b)} ⭐") for b in bets[i:i + 4]] for i in range(0, len(bets), 4)]
+    rows.append([B("bet_custom", "bet:c")])
+    rows.append([B("back", "home")])
+    await show(ev, "game", text, KB(rows))
+
+
+@usr.callback_query(F.data == "game")
+async def cb_game(c: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await c.answer()
+    await sec_game(c)
+
+
+async def adv_start(ev, bet):
+    uid = uid_of(ev)
+    if isinstance(ev, CallbackQuery):
+        await ev.answer()
+    a = await fetchone("select * from adv where user_id=?", (uid,))
+    if a:
+        return await show(ev, "adv", adv_text(a, "▶️ Ты уже в пути!\n\n"), adv_kb(a))
+    if bet < SN("game_min"):
+        return await warn(ev, f"Минимальная ставка — {S('game_min')} ⭐")
+    cur = await run("update users set balance=balance-? where id=? and balance>=?", (bet, uid, bet))
+    if cur.rowcount == 0:
+        return await warn(ev, "Недостаточно средств на балансе")
+    await ledger(uid, "bet", -bet)
+    await run("insert into adv(user_id,bet,stage,hp,mult,bonus,extra) values(?,?,0,?,0,0,'')", (uid, bet, hp_max()))
+    a = await prepare(uid)
+    await show(ev, "adv", adv_text(a, "🎅 Ты отправляешься в новогоднее приключение!\n\n"), adv_kb(a))
+
+
+@usr.callback_query(F.data.startswith("bet:"))
+async def cb_bet(c: CallbackQuery, state: FSMContext):
+    v = c.data[4:]
+    if v == "c":
+        await c.answer()
+        await state.set_state(St.bet)
+        return await c.message.answer(bold("Введите сумму ставки (⭐):"), reply_markup=KB([[B("cancel", "game")]]))
+    await adv_start(c, int(v))
+
+
+@usr.message(St.bet)
+async def msg_bet(m: Message, state: FSMContext):
+    try:
+        bet = parse(m.text)
+    except Exception:
+        return await m.answer(bold("Введите число, например 1.5"))
+    await state.clear()
+    await adv_start(m, bet)
+
+
+@usr.callback_query(F.data.startswith("adv:"))
+async def cb_adv(c: CallbackQuery, state: FSMContext):
+    uid = c.from_user.id
+    if uid in BUSY:
+        return await c.answer("Подожди секунду…")
+    BUSY.add(uid)
+    try:
+        a = await fetchone("select * from adv where user_id=?", (uid,))
+        if not a:
+            await c.answer("Приключение уже закончено", show_alert=True)
+            return await sec_game(c)
+        parts = c.data.split(":")
+        act, arg = parts[1], (parts[2] if len(parts) > 2 else None)
+        bet, hp, mult, bonus = a["bet"], a["hp"], a["mult"], a["bonus"]
+        stage = min(a["stage"], len(STAGES) - 1)
+        typ, name, gain, mod_, _ = STAGES[stage]
+        if act == "cash":
+            if mult <= 0:
+                return await c.answer("Пока нечего забирать — сначала заработай множитель", show_alert=True)
+            await c.answer()
+            prize = int(bet * mult / 100)
+            await run("delete from adv where user_id=?", (uid,))
+            await credit(c.bot, uid, prize, src="game")
+            return await adv_end(c, bet, prize)
+        valid = ((act in ("atk", "sneak", "search") and typ in ("fight", "boss")) or (act == "box" and typ == "gift")
+                 or (act == "ans" and typ == "riddle") or (act == "buy" and typ == "elf"))
+        if not valid:
+            return await c.answer()
+        cost = SN("adv_shop_cost")
+        max_bonus = int(float(S("adv_max_bonus")))
+        if typ == "elf" and arg in ("potion", "gear"):
+            if mult < cost:
+                return await c.answer("Не хватает множителя для покупки", show_alert=True)
+            if arg == "potion" and hp >= hp_max():
+                return await c.answer("Сердца уже полные", show_alert=True)
+            if arg == "gear" and bonus >= max_bonus:
+                return await c.answer("Бонус к атаке уже максимальный", show_alert=True)
+        await c.answer()
+        await safe_edit(c.message, adv_text(a) + "\n\n🎲 <i>Бросаю кубик…</i>")
+        await asyncio.sleep(1)
+        note = ""
+        if typ in ("fight", "boss"):
+            if act == "atk":
+                if RNG.random() * 100 < atk_p(stage, bonus):
+                    mult += gain
+                    note = f"⚔️ Победа! Множитель +{gain / 100:.2f}\n\n"
+                else:
+                    hp -= 1
+                    note = "💥 Враг ранил тебя! −1 ❤️\n\n"
+            elif act == "sneak":
+                if RNG.random() * 100 < float(S("adv_sneak_p")):
+                    g2 = SN("adv_sneak_gain")
+                    mult += g2
+                    note = f"🛡 Удалось пробраться! Множитель +{g2 / 100:.2f}\n\n"
+                else:
+                    hp -= 1
+                    note = "👣 Тебя заметили! −1 ❤️\n\n"
+            else:
+                if RNG.random() * 100 < float(S("adv_search_p")):
+                    b2 = int(float(S("adv_search_bonus")))
+                    bonus = min(max_bonus, bonus + b2)
+                    note = f"🔍 Нашёл снаряжение! Бонус к атаке +{b2}%\n\n"
+                else:
+                    hp -= 1
+                    note = "🕸 Засада в темноте! −1 ❤️\n\n"
+        elif typ == "gift":
+            r = RNG.random()
+            if r < 0.25:
+                mult += gain
+                note = f"🎁 Джекпот! В коробке сверкающий сюрприз. Множитель +{gain / 100:.2f}\n\n"
+            elif r < 0.70:
+                g2 = int(gain * 0.4)
+                mult += g2
+                note = f"🎀 Подарок неплох! Множитель +{g2 / 100:.2f}\n\n"
+            else:
+                hp -= 1
+                note = "💣 Это была хлопушка-ловушка! −1 ❤️\n\n"
+        elif typ == "riddle":
+            rd = riddle_of(a)
+            if rd and int(arg) == rd[2]:
+                mult += gain
+                note = f"🎅 Верно! Дед Мороз доволен. Множитель +{gain / 100:.2f}\n\n"
+            else:
+                hp -= 1
+                note = f"🥶 Неверно! Правильный ответ: {esc(rd[1][rd[2]]) if rd else '—'}. −1 ❤️\n\n"
+        else:  # elf
+            if arg == "potion":
+                mult -= cost
+                hp += 1
+                note = "🧪 Ты выпил зелье: +1 ❤️\n\n"
+            elif arg == "gear":
+                b2 = int(float(S("adv_search_bonus")))
+                mult -= cost
+                bonus = min(max_bonus, bonus + b2)
+                note = f"🛠 Купил снаряжение: бонус к атаке +{b2}%\n\n"
+            else:
+                note = "🚶 Ты прошёл мимо торговца.\n\n"
+        if hp <= 0:
+            await run("delete from adv where user_id=?", (uid,))
+            return await adv_end(c, bet, 0, note)
+        stage += 1
+        if stage >= len(STAGES):
+            prize = int(bet * mult / 100)
+            await run("delete from adv where user_id=?", (uid,))
+            if prize > 0:
+                await credit(c.bot, uid, prize, src="game")
+            return await adv_end(c, bet, prize, note + "🏁 Ты прошёл все этапы!\n\n")
+        await run("update adv set stage=?, hp=?, mult=?, bonus=? where user_id=?", (stage, hp, mult, bonus, uid))
+        a2 = await prepare(uid)
+        await safe_edit(c.message, adv_text(a2, note), adv_kb(a2))
+    finally:
+        BUSY.discard(uid)
+
+
+# ═════════════════════════ Розыгрыши ═════════════════════════
+async def sec_gw(ev):
+    rows = await fetchall("select * from giveaways where status='active' order by end_ts")
+    kb = [[B("dyn", f"gw:{g['id']}", label=f"{plain(g['title'])} • {fmt(g['prize'])} ⭐")] for g in rows]
+    kb.append([B("back", "home")])
+    text = render("giveaways") + ("" if rows else "\n\n" + bold("Сейчас активных розыгрышей нет."))
+    await show(ev, "giveaways", text, KB(kb))
+
+
+@usr.callback_query(F.data == "gw")
+async def cb_gw(c: CallbackQuery):
+    await c.answer()
+    await sec_gw(c)
+
+
+def gw_conditions(g):
+    lines = [f"• Подписка: {esc(parse_chat(ch)[0])}" for ch in filter(None, (g["chats"] or "").split("\n"))]
+    if g["min_tasks"]:
+        lines.append(f"• Выполнить заданий: {g['min_tasks']}+")
+    if g["min_refs"]:
+        lines.append(f"• Пригласить друзей: {g['min_refs']}+")
+    return "\n".join(lines) or "• Без условий"
+
+
+def gw_text(g, n):
+    end = time.strftime("%d.%m %H:%M", time.gmtime(g["end_ts"] + 3 * 3600))
+    return render("gw_view", title=g["title"], prize=fmt(g["prize"]), winners=g["winners"], end=end,
+                  conditions=gw_conditions(g), n=n)
+
+
+@usr.callback_query(F.data.startswith("gw:"))
+async def cb_gw_view(c: CallbackQuery):
+    await c.answer()
+    g = await fetchone("select * from giveaways where id=? and status='active'", (int(c.data[3:]),))
+    if not g:
+        return await sec_gw(c)
+    n = (await fetchone("select count(*) n from gw_members where gw_id=?", (g["id"],)))["n"]
+    rows = []
+    for i, ch in enumerate(filter(None, (g["chats"] or "").split("\n")), 1):
+        u = parse_chat(ch)[1]
+        if u:
+            rows.append([B("channel", url=u, n=i)])
+    rows.append([B("join", f"gwj:{g['id']}")])
+    rows.append([B("back", "gw")])
+    await show(c, "gw_view", gw_text(g, n), KB(rows))
+
+
+@usr.callback_query(F.data.startswith("gwj:"))
+async def cb_gw_join(c: CallbackQuery):
+    g = await fetchone("select * from giveaways where id=? and status='active'", (int(c.data[4:]),))
+    if not g:
+        return await c.answer("Розыгрыш завершён", show_alert=True)
+    uid = c.from_user.id
+    fails = []
+    for ch in filter(None, (g["chats"] or "").split("\n")):
+        if not await is_member(c.bot, parse_chat(ch)[0], uid):
+            fails.append(f"подписка на {parse_chat(ch)[0]}")
+    u = await fetchone("select tasks_done from users where id=?", (uid,))
+    if g["min_tasks"] and u["tasks_done"] < g["min_tasks"]:
+        fails.append(f"выполнено заданий: {u['tasks_done']}/{g['min_tasks']}")
+    refs = (await fetchone("select count(*) n from users where ref_by=?", (uid,)))["n"]
+    if g["min_refs"] and refs < g["min_refs"]:
+        fails.append(f"приглашено друзей: {refs}/{g['min_refs']}")
+    if fails:
+        return await c.answer("❌ Не выполнено:\n" + "\n".join(fails), show_alert=True)
+    cur = await run("insert or ignore into gw_members(gw_id,user_id) values(?,?)", (g["id"], uid))
+    if cur.rowcount:
+        await log("Участие в розыгрыше", uid, f"#{g['id']}")
+    await c.answer("✅ Вы участвуете!" if cur.rowcount else "Вы уже участвуете", show_alert=True)
+
+
+async def finish_gw(bot, gid):
+    g = await fetchone("select * from giveaways where id=? and status='active'", (gid,))
+    if not g:
+        return 0
+    await run("update giveaways set status='done' where id=?", (gid,))
+    mem = [r["user_id"] for r in await fetchall("select user_id from gw_members where gw_id=?", (gid,))]
+    winners = RNG.sample(mem, min(len(mem), g["winners"]))
+    for w in winners:
+        await credit(bot, w, g["prize"], src="giveaway")
+        try:
+            await bot.send_message(w, bold(f"🎉 Вы победили в розыгрыше «{plain(g['title'])}»: +{fmt(g['prize'])} ⭐"))
+        except Exception:
+            pass
+    await log("Розыгрыш завершён", None, f"«{esc(plain(g['title']))}»: участников {len(mem)}, победителей {len(winners)}", important=True)
+    return len(winners)
+
+
+# ═════════════════════════ Кейсы ═════════════════════════
+def pct(w, tot):
+    return f"{w / tot * 100:.2f}".rstrip("0").rstrip(".")
+
+
+def item_value_text(i):
+    return {"stars": f"{fmt(i['value'])} ⭐", "gift": f"подарок ≈ {fmt(i['value'])} ⭐"}.get(i["kind"], "пусто")
+
+
+def item_line(i, tot):
+    return S("case_item_fmt").replace("{title}", i["title"]).replace("{chance}", pct(i["weight"], tot)) \
+        .replace("{value}", item_value_text(i))
+
+
+async def sec_cases(ev):
+    rows = await fetchall("select * from cases where active=1 order by price")
+    kb = [[B("dyn", f"case:{r['id']}", label=f"{plain(r['title'])} • {fmt(r['price'])} ⭐")] for r in rows]
+    kb.append([B("back", "home")])
+    await show(ev, "cases", render("cases", balance=fmt(await balance_of(uid_of(ev)))), KB(kb))
+
+
+@usr.callback_query(F.data == "cases")
+async def cb_cases(c: CallbackQuery):
+    await c.answer()
+    await sec_cases(c)
+
+
+@usr.callback_query(F.data.startswith("case:"))
+async def cb_case(c: CallbackQuery):
+    await c.answer()
+    cs = await fetchone("select * from cases where id=? and active=1", (int(c.data[5:]),))
+    if not cs:
+        return await sec_cases(c)
+    items = await fetchall("select * from case_items where case_id=? order by weight desc", (cs["id"],))
+    tot = sum(i["weight"] for i in items) or 1
+    descr = KV.get(f"cdesc:{cs['id']}")
+    text = render("case_view", title=cs["title"], price=fmt(cs["price"]), descr=(descr + "\n\n") if descr else "",
+                  items="\n".join(item_line(i, tot) for i in items))
+    kb = KB([[B("open_case", f"copen:{cs['id']}", price=fmt(cs["price"]))], [B("back", "cases")]])
+    key = f"case_{cs['id']}" if get_media(f"case_{cs['id']}")[0] else "case_view"
+    await show(c, key, text, kb)
+
+
+@usr.callback_query(F.data.startswith("copen:"))
+async def cb_copen(c: CallbackQuery):
+    uid = c.from_user.id
+    if uid in BUSY:
+        return await c.answer("Подожди секунду…")
+    cs = await fetchone("select * from cases where id=? and active=1", (int(c.data[6:]),))
+    items = await fetchall("select * from case_items where case_id=?", (cs["id"],)) if cs else []
+    if not cs or not items:
+        return await c.answer("Кейс недоступен", show_alert=True)
+    BUSY.add(uid)
+    try:
+        cur = await run("update users set balance=balance-? where id=? and balance>=?", (cs["price"], uid, cs["price"]))
+        if cur.rowcount == 0:
+            return await c.answer(f"Нужно {fmt(cs['price'])} ⭐ на балансе", show_alert=True)
+        await c.answer()
+        await ledger(uid, "case_price", -cs["price"])
+        prize = RNG.choices(items, weights=[i["weight"] for i in items])[0]
+        head = render("case_open", title=plain(cs["title"]))
+        msg = c.message
+        if has_media(msg):
+            try:
+                await msg.delete()
+            except Exception:
+                pass
+            msg = await c.bot.send_message(msg.chat.id, head)
+        for d in (0.6, 0.6, 0.7, 0.8, 1.0, 1.2):
+            a, b, c3 = RNG.choices(items, k=3)
+            await safe_edit(msg, head + f"\n\n▫️ {esc(plain(a['title']))}\n▶️ <b>{esc(plain(b['title']))}</b> ◀️\n▫️ {esc(plain(c3['title']))}")
+            await asyncio.sleep(d)
+        await safe_edit(msg, head + f"\n\n▫️ ❔\n▶️ <b>{esc(plain(prize['title']))}</b> ◀️\n▫️ ❔")
+        await asyncio.sleep(1)
+        if prize["kind"] == "stars":
+            await credit(c.bot, uid, prize["value"], src="case")
+        elif prize["kind"] == "gift":
+            await gift_request(c.bot, c.from_user, prize["value"], f"{plain(prize['title'])} (кейс «{plain(cs['title'])}»)")
+        bal = await balance_of(uid)
+        key = {"stars": "case_win_stars", "gift": "case_win_gift"}.get(prize["kind"], "case_none")
+        res = render(key, prize=prize["title"], value=fmt(prize["value"]), balance=fmt(bal))
+        await log("Кейс", uid, f"«{esc(plain(cs['title']))}»: {esc(plain(prize['title']))}",
+                  important=prize["kind"] == "gift" or prize["value"] >= SN("log_big"))
+        kb = KB([[B("again_case", f"copen:{cs['id']}", price=fmt(cs["price"]))], [B("all_cases", "cases")], [B("back", "home")]])
+        await safe_edit(msg, res, kb)
+    finally:
+        BUSY.discard(uid)
+
+
+# ═════════════════════════ Чеки ═════════════════════════
+async def check_link(bot, code):
+    return f"https://t.me/{BOT_USERNAME}?start=chk_{code}"
+
+
+def check_value(ch):
+    return f"{fmt(ch['amount'])} ⭐" if ch["kind"] == "stars" else f"🧸 Мишка (≈ {fmt(ch['amount'])} ⭐)"
+
+
+def check_valid(ch):
+    return bool(ch and ch["active"] and ch["used"] < ch["max_act"])
+
+
+async def show_check(bot, chat_id, code):
+    ch = await fetchone("select * from checks where code=?", (code,))
+    if not check_valid(ch):
+        return await bot.send_message(chat_id, bold("❌ Чек недействителен или уже закончился"), reply_markup=menu_kb())
+    text = (f"{ch['title']}\n\n" if ch["title"] else "") + \
+           f"🧾 <b>Чек:</b> {check_value(ch)}\n<b>Осталось активаций: {ch['max_act'] - ch['used']}</b>" + \
+           ("\n🔒 <b>Нужен пароль</b>" if ch["password"] else "")
+    kb = KB([[B("ck_activate", f"ckact:{code}")], [B("back", "home")]])
+    if ch["photo"]:
+        await bot.send_photo(chat_id, ch["photo"], caption=text, reply_markup=kb)
+    else:
+        await bot.send_message(chat_id, text, reply_markup=kb)
+
+
+async def do_activate(bot, user, code):
+    await run("insert or ignore into users(id,username,joined) values(?,?,?)", (user.id, user.username, int(time.time())))
+    ch = await fetchone("select * from checks where code=?", (code,))
+    if not check_valid(ch):
+        return bold("❌ Чек недействителен или уже закончился")
+    cur = await run("insert or ignore into check_use(code,user_id) values(?,?)", (code, user.id))
+    if cur.rowcount == 0:
+        return bold("ℹ️ Вы уже активировали этот чек")
+    cur = await run("update checks set used=used+1 where code=? and active=1 and used<max_act", (code,))
+    if cur.rowcount == 0:
+        await run("delete from check_use where code=? and user_id=?", (code, user.id))
+        return bold("❌ Чек закончился")
+    if ch["kind"] == "stars":
+        await credit(bot, user.id, ch["amount"], src="check")
+        out = bold(f"✅ Чек активирован: +{fmt(ch['amount'])} ⭐ на баланс!")
+    else:
+        await gift_request(bot, user, ch["amount"], f"🧸 Мишка (чек {code})")
+        out = bold("✅ Чек активирован! Заявка на мишку отправлена модератору.")
+    await log("Чек активирован", user.id, f"код {code} • {check_value(ch)} • создатель {ch['creator'] or 'админ'}")
+    if ch["creator"]:
+        try:
+            await bot.send_message(ch["creator"], bold(f"🧾 Ваш чек активировали (+{fmt(ch['amount'])} ⭐ получателю)."))
+        except Exception:
+            pass
+    return out
+
+
+async def sec_checks(ev):
+    text = render("checks", min=S("check_min"), balance=fmt(await balance_of(uid_of(ev))))
+    kb = KB([[B("ck_new", "ck:new")], [B("ck_my", "ck:my"), B("ck_act", "ck:act")], [B("back", "profile")]])
+    await show(ev, "checks", text, kb)
+
+
+@usr.callback_query(F.data == "checks")
+async def cb_checks(c: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await c.answer()
+    await sec_checks(c)
+
+
+@usr.callback_query(F.data == "ck:new")
+async def ck_new(c: CallbackQuery, state: FSMContext):
+    bal, mn = await balance_of(c.from_user.id), SN("check_min")
+    if bal < mn:
+        return await c.answer(f"Для чека нужно минимум {fmt(mn)} ⭐. У вас {fmt(bal)} ⭐", show_alert=True)
+    await c.answer()
+    await state.set_state(St.chkuser)
+    await state.update_data(step="total")
+    await c.message.answer(bold(f"Введите общую сумму чека (от {fmt(mn)} до {fmt(bal)} ⭐):"), reply_markup=KB([[B("cancel", "checks")]]))
+
+
+@usr.message(St.chkuser)
+async def ck_flow(m: Message, state: FSMContext):
+    d = await state.get_data()
+    step, uid = d["step"], m.from_user.id
+    if step == "total":
+        try:
+            v = parse(m.text)
+        except Exception:
+            return await m.answer(bold("Введите число"))
+        bal, mn = await balance_of(uid), SN("check_min")
+        if v < mn or v > bal:
+            return await m.answer(bold(f"Сумма должна быть от {fmt(mn)} до {fmt(bal)} ⭐"))
+        await state.update_data(total=v, step="acts")
+        await m.answer(bold(f"Сколько активаций (1–{max(1, min(1000, v // 10))})? Сумма делится поровну."))
+    elif step == "acts":
+        try:
+            n = int(m.text)
+        except Exception:
+            return await m.answer(bold("Введите целое число"))
+        mx = max(1, min(1000, d["total"] // 10))
+        if not 1 <= n <= mx:
+            return await m.answer(bold(f"От 1 до {mx}"))
+        await state.update_data(acts=n, step="pwd")
+        await m.answer(bold(f"По {fmt(d['total'] // n)} ⭐ за активацию.") + "\n<i>Пароль для чека? Отправьте пароль или «-» без пароля.</i>")
+    elif step == "pwd":
+        pwd = None if m.text.strip() == "-" else m.text.strip()
+        n = d["acts"]
+        each = d["total"] // n
+        cur = await run("update users set balance=balance-? where id=? and balance>=?", (each * n, uid, each * n))
+        if cur.rowcount == 0:
+            await state.clear()
+            return await m.answer(bold("Недостаточно средств"))
+        await ledger(uid, "check_create", -each * n)
+        code = secrets.token_urlsafe(6)
+        await run("insert into checks(code,creator,kind,amount,max_act,password) values(?,?,?,?,?,?)", (code, uid, "stars", each, n, pwd))
+        await state.clear()
+        link = await check_link(m.bot, code)
+        await log("Чек создан", uid, f"{n} × {fmt(each)} ⭐", important=each * n >= SN("log_big"))
+        await m.answer(bold(f"✅ Чек создан: {n} × {fmt(each)} ⭐") + (f"\n🔒 Пароль: <code>{esc(pwd)}</code>" if pwd else "") +
+                       f"\n\n<code>{link}</code>",
+                       reply_markup=KB([[B("share", url=f"https://t.me/share/url?url={quote(link)}&text={quote('Держи чек на звёзды 🎁')}")],
+                                        [B("back", "checks")]]))
+
+
+@usr.callback_query(F.data == "ck:my")
+async def ck_my(c: CallbackQuery):
+    await c.answer()
+    rows = await fetchall("select * from checks where creator=? and active=1 order by rowid desc limit 20", (c.from_user.id,))
+    kb = [[B("dyn", f"ckm:{r['code']}", label=f"{fmt(r['amount'])} ⭐ • {r['used']}/{r['max_act']}")] for r in rows]
+    kb.append([B("back", "checks")])
+    await show(c, "checks_my", bold("📜 Мои чеки" if rows else "У вас нет активных чеков"), KB(kb))
+
+
+@usr.callback_query(F.data.startswith("ckm:"))
+async def ck_card(c: CallbackQuery):
+    await c.answer()
+    ch = await fetchone("select * from checks where code=? and creator=? and active=1", (c.data[4:], c.from_user.id))
+    if not ch:
+        return await ck_my(c)
+    link = await check_link(c.bot, ch["code"])
+    left = (ch["max_act"] - ch["used"]) * ch["amount"]
+    text = bold(f"🧾 {fmt(ch['amount'])} ⭐ × {ch['max_act']}\nАктивировано: {ch['used']}\nПароль: {esc(ch['password'] or 'нет')}\n"
+                f"Не использовано: {fmt(left)} ⭐") + f"\n\n<code>{link}</code>"
+    await show(c, "checks_card", text, KB([[B("ck_del", f"ckd:{ch['code']}")], [B("back", "ck:my")]]))
+
+
+@usr.callback_query(F.data.startswith("ckd:"))
+async def ck_del(c: CallbackQuery):
+    code = c.data[4:]
+    cur = await run("update checks set active=0 where code=? and creator=? and active=1", (code, c.from_user.id))
+    if cur.rowcount == 0:
+        return await c.answer("Чек уже удалён", show_alert=True)
+    ch = await fetchone("select * from checks where code=?", (code,))
+    back = (ch["max_act"] - ch["used"]) * ch["amount"]
+    if back > 0:
+        await credit(c.bot, c.from_user.id, back, src="refund")
+    await c.answer(f"Возвращено {fmt(back)} ⭐", show_alert=True)
+    await ck_my(c)
+
+
+@usr.callback_query(F.data == "ck:act")
+async def ck_act(c: CallbackQuery, state: FSMContext):
+    await c.answer()
+    await state.set_state(St.chkact)
+    await c.message.answer(bold("Отправьте код или ссылку чека:"), reply_markup=KB([[B("cancel", "checks")]]))
+
+
+@usr.message(St.chkact)
+async def ck_act_msg(m: Message, state: FSMContext):
+    await state.clear()
+    await show_check(m.bot, m.chat.id, (m.text or "").strip().split("chk_")[-1])
+
+
+@usr.callback_query(F.data.startswith("ckact:"))
+async def ck_activate(c: CallbackQuery, state: FSMContext):
+    code = c.data[6:]
+    ch = await fetchone("select * from checks where code=?", (code,))
+    if not check_valid(ch):
+        return await c.answer("❌ Чек недействителен или закончился", show_alert=True)
+    await c.answer()
+    if ch["password"]:
+        await state.set_state(St.chkpwd)
+        await state.update_data(code=code)
+        return await c.message.answer(bold("🔒 Введите пароль чека:"), reply_markup=KB([[B("cancel", "checks")]]))
+    await c.message.answer(await do_activate(c.bot, c.from_user, code), reply_markup=menu_kb())
+
+
+@usr.message(St.chkpwd)
+async def ck_pwd(m: Message, state: FSMContext):
+    code = (await state.get_data())["code"]
+    ch = await fetchone("select * from checks where code=?", (code,))
+    if not check_valid(ch):
+        await state.clear()
+        return await m.answer(bold("❌ Чек недействителен или закончился"), reply_markup=menu_kb())
+    if (m.text or "").strip() != ch["password"]:
+        return await m.answer(bold("❌ Неверный пароль, попробуйте ещё раз"))
+    await state.clear()
+    await m.answer(await do_activate(m.bot, m.from_user, code), reply_markup=menu_kb())
+
+
+GO = {"tasks": sec_tasks, "profile": sec_profile, "withdraw": sec_withdraw, "support": sec_support, "game": sec_game,
+      "giveaways": sec_gw, "cases": sec_cases, "checks": sec_checks}
+
+
+# ═════════════════════════ Панели: админ и модераторы ═════════════════════════
+BACK = [("⬅️ В панель", "a:menu")]
+
+
+async def edit(c, text, kb=None):
+    try:
+        await c.message.edit_text(text, reply_markup=kb)
+    except TelegramBadRequest as e:
+        if "not modified" not in str(e):
+            await c.message.answer(text, reply_markup=kb)
+
+
+def admin_kb():
+    paused = KV.get("paused") == "1"
+    return K([[("📝 Тексты и медиа", "a:texts"), ("🎨 Стиль", "a:sty:_g")],
+              [("🔘 Кнопки", "a:btns")],
+              [("📋 Задания", "a:tasks"), ("📸 Проверка", "a:subs")],
+              [("🎉 Розыгрыши", "a:gws"), ("📦 Кейсы", "a:cases")],
+              [("🧾 Чеки", "a:chks"), ("🗺 Этапы приключения", "a:stg")],
+              [("🎟 Промокоды", "a:prm"), ("⚙️ Настройки", "a:set")],
+              [("👤 Пользователь", "a:usr"), ("💰 Выдать баланс", "a:give")],
+              [("👮 Модераторы", "a:mods"), ("💸 Заявки на вывод", "a:wds")],
+              [("📣 Рассылка", "a:bc"), ("📰 Пост в канал", "a:ch")],
+              [("📜 Логи", "a:logs"), ("📊 Статистика", "a:stats")],
+              [("▶️ Включить бота" if paused else "⏸ Поставить бота на паузу", "a:pause", "danger" if not paused else "success")]])
+
+
+def mod_kb():
+    return K([[("📸 Проверка заданий", "a:subs")], [("💸 Заявки на вывод", "a:wds")], [("🎟 Промокоды", "a:prm")],
+              [("👤 Пользователь (бан / разбан)", "a:usr")]])
+
+
+def panel_for(user):
+    return ("⚙️ <b>Админ-панель</b>", admin_kb()) if is_admin_user(user) else ("🛡 <b>Панель модератора</b>", mod_kb())
+
+
+@adm.message(Command("admin"))
+async def cmd_admin(m: Message, state: FSMContext):
+    await state.clear()
+    await m.answer("⚙️ <b>Админ-панель</b>", reply_markup=admin_kb())
+
+
+@mod.message(Command("mod"))
+async def cmd_mod(m: Message, state: FSMContext):
+    await state.clear()
+    text, kb = panel_for(m.from_user)
+    await m.answer(text, reply_markup=kb)
+
+
+@mod.callback_query(F.data == "a:menu")
+async def a_menu(c: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await c.answer()
+    text, kb = panel_for(c.from_user)
+    await edit(c, text, kb)
+
+
+@adm.callback_query(F.data == "a:pause")
+async def a_pause(c: CallbackQuery):
+    new = "0" if KV.get("paused") == "1" else "1"
+    await set_kv("paused", new)
+    await log("Бот на паузе" if new == "1" else "Бот включён", c.from_user.id, "", important=True)
+    await c.answer("⏸ Бот на паузе" if new == "1" else "▶️ Бот включён", show_alert=True)
+    await edit(c, "⚙️ <b>Админ-панель</b>", admin_kb())
+
+
+# ── Решения по заявкам (админ + модераторы), с причиной ──
+@mod.callback_query(F.data.regexp(r"^a:(wd|sb):(ok|no):\d+$"))
+async def a_decide(c: CallbackQuery, state: FSMContext):
+    _, what, act, i = c.data.split(":")
+    table = "withdrawals" if what == "wd" else "submissions"
+    if not await fetchone(f"select 1 from {table} where id=? and status='pending'", (int(i),)):
+        return await c.answer("Уже обработано", show_alert=True)
+    await c.answer()
+    try:
+        await c.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    await state.set_state(St.reason)
+    await state.update_data(what=what, act=act, id=int(i))
+    await c.message.answer(("✅ Принять" if act == "ok" else "❌ Отклонить") + f" #{i}\nНапишите причину / комментарий — "
+                           "пользователь его увидит. Или «-», чтобы без причины:",
+                           reply_markup=K([[("↩️ Отмена (вернуть кнопки)", f"a:rb:{what}:{i}")]]))
+
+
+@mod.callback_query(F.data.startswith("a:rb:"))
+async def a_rb(c: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await c.answer()
+    _, _, what, i = c.data.split(":")
+    await c.message.answer(f"Заявка #{i}", reply_markup=K([[("✅ Принять", f"a:{what}:ok:{i}", "success"),
+                                                            ("❌ Отклонить", f"a:{what}:no:{i}", "danger")]]))
+
+
+async def finish_decision(bot, what, act, i, reason, by):
+    why = f"\n💬 Причина: {reason}" if reason else ""
+    note_r = reason or ""
+    if what == "wd":
+        w = await fetchone("select * from withdrawals where id=? and status='pending'", (i,))
+        if not w:
+            return "Уже обработано"
+        uid = w["user_id"]
+        if act == "ok":
+            await run("update withdrawals set status='paid', reason=? where id=?", (note_r, i))
+            total = w["amount"] + w["amount"] * (w["bonus_pct"] or 0) // 100
+            msg = (f"✅ Ваш подарок «{esc(w['note'])}» выдан!" if w["note"] else
+                   f"✅ Ваша заявка #{i} выплачена: {fmt(total)} ⭐" + (f" (с бонусом +{w['bonus_pct']}%)" if w["bonus_pct"] else "")) + why
+        else:
+            await run("update withdrawals set status='rejected', reason=? where id=?", (note_r, i))
+            if w["note"]:
+                msg = f"❌ Заявка на подарок «{esc(w['note'])}» отклонена." + why
+            else:
+                await run("update users set balance=balance+? where id=?", (w["amount"], uid))
+                await ledger(uid, "refund", w["amount"])
+                msg = f"❌ Заявка #{i} отклонена, {fmt(w['amount'])} ⭐ возвращены на баланс." + why
+        await log("Решение по выводу", uid, f"#{i}: {'принято' if act == 'ok' else 'отклонено'} • решил {by}"
+                  + (f" • {esc(plain(reason))}" if reason else ""))
+    else:
+        s = await fetchone("select * from submissions where id=? and status='pending'", (i,))
+        if not s:
+            return "Уже обработано"
+        uid = s["user_id"]
+        t = await fetchone("select * from tasks where id=?", (s["task_id"],))
+        title = esc(plain(t["title"])) if t else f"#{s['task_id']}"
+        if act == "ok":
+            await run("update submissions set status='approved', reason=? where id=?", (note_r, i))
+            await run("insert or ignore into task_done(user_id,task_id,done_ts,status) values(?,?,?,'ok')", (uid, s["task_id"], int(time.time())))
+            reward = t["reward"] if t else 0
+            if reward:
+                await credit(bot, uid, reward, task=True, commission=True, src="task")
+            msg = f"✅ Задание «{title}» принято: +{fmt(reward)} ⭐" + why
+        else:
+            await run("update submissions set status='rejected', reason=? where id=?", (note_r, i))
+            msg = f"❌ Заявка по заданию «{title}» отклонена. Можно отправить новую." + why
+        await log("Решение по заявке", uid, f"#{i}: {'принято' if act == 'ok' else 'отклонено'} • решил {by}"
+                  + (f" • {esc(plain(reason))}" if reason else ""))
+    try:
+        await bot.send_message(uid, bold(msg.split("\n💬")[0]) + (("\n💬 <i>Причина: " + reason + "</i>") if reason else ""))
+    except Exception:
+        pass
+    if what == "wd" and act == "ok":
+        await send_review(bot, uid, i)
+    return "✅ Готово, пользователь уведомлён"
+
+
+@mod.message(St.reason)
+async def a_reason(m: Message, state: FSMContext):
+    d = await state.get_data()
+    await state.clear()
+    reason = None if (m.text or "").strip() == "-" else clean_html(m)
+    by = f"@{m.from_user.username}" if m.from_user.username else m.from_user.id
+    await m.answer(await finish_decision(m.bot, d["what"], d["act"], d["id"], reason, by))
+
+
+@mod.callback_query(F.data == "a:subs")
+async def a_subs(c: CallbackQuery):
+    await c.answer()
+    rows = await fetchall("select s.*, t.title, t.reward from submissions s left join tasks t on t.id=s.task_id "
+                          "where s.status='pending' order by s.id limit 10")
+    if not rows:
+        return await edit(c, "Нет заявок на проверке", K([BACK]))
+    for r in rows:
+        await send_media(c.bot, c.message.chat.id, r["media_type"] or "photo", r["file_id"],
+                         f"📸 <b>Заявка #{r['id']}</b> • {esc(plain(r['title'] or '?'))} (+{fmt(r['reward'] or 0)} ⭐) • <code>{r['user_id']}</code>",
+                         K([[("✅ Принять", f"a:sb:ok:{r['id']}", "success"), ("❌ Отклонить", f"a:sb:no:{r['id']}", "danger")]]))
+
+
+@mod.callback_query(F.data == "a:wds")
+async def a_wds(c: CallbackQuery):
+    await c.answer()
+    rows = await fetchall("select * from withdrawals where status='pending' order by id limit 10")
+    if not rows:
+        return await edit(c, "Нет ожидающих заявок", K([BACK]))
+    for w in rows:
+        total = w["amount"] + w["amount"] * (w["bonus_pct"] or 0) // 100
+        await c.message.answer(f"💸 Заявка #{w['id']} • <a href=\"tg://user?id={w['user_id']}\">{w['user_id']}</a> • "
+                               f"<b>{fmt(w['amount'])} ⭐</b> (к выплате {fmt(total)}) {esc(w['note'] or '')}",
+                               reply_markup=K([[("✅ Выплачено", f"a:wd:ok:{w['id']}", "success"), ("❌ Отклонить", f"a:wd:no:{w['id']}", "danger")]]))
+
+
+# ── Пользователи: поиск, бан, логи ──
+def fmt_logs(rows):
+    out, total = [], 0
+    for r in rows:
+        line = (f"{time.strftime('%d.%m %H:%M', time.gmtime(r['ts'] + 3 * 3600))} • <b>{r['event']}</b>"
+                + (f" • <code>{r['user_id']}</code>" if r["user_id"] else "") + (f"\n   {r['details']}" if r["details"] else ""))
+        if total + len(line) > 3800:
+            break
+        out.append(line)
+        total += len(line)
+    return "\n".join(out) or "Логов пока нет"
+
+
+async def user_card(uid, admin):
+    u = await fetchone("select * from users where id=?", (uid,))
+    text = (f"👤 <b>{uid}</b> @{esc(u['username'] or '—')}\nБаланс: <b>{fmt(u['balance'])} ⭐</b>\n"
+            f"Реферер: {u['ref_by'] or '—'}\nСтатус: {'⛔ ЗАБАНЕН' if u['banned'] else 'активен'}\n\n" + await risk_summary(uid))
+    rows = [[("✅ Разбанить" if u["banned"] else "⛔ Забанить", f"a:ub:{uid}", "success" if u["banned"] else "danger")]]
+    if admin:
+        rows[0].append(("💰 Изменить баланс", f"a:ua:{uid}"))
+    rows += [[("📜 Логи пользователя", f"a:ul:{uid}")], BACK]
+    return text, K(rows)
+
+
+async def find_user(q):
+    q = (q or "").strip().lstrip("@")
+    if q.isdigit():
+        return await fetchone("select id from users where id=?", (int(q),))
+    return await fetchone("select id from users where lower(username)=?", (q.lower(),))
+
+
+@mod.callback_query(F.data == "a:usr")
+async def a_usr(c: CallbackQuery, state: FSMContext):
+    await c.answer()
+    await state.set_state(St.finduser)
+    await state.update_data(next="card")
+    await c.message.answer("Отправьте ID или @username пользователя:", reply_markup=K([[("❌ Отмена", "a:menu")]]))
+
+
+@mod.message(St.finduser)
+async def a_usr_find(m: Message, state: FSMContext):
+    d = await state.get_data()
+    u = await find_user(m.text)
+    if not u:
+        return await m.answer("Не найден (пользователь должен был запускать бота). Попробуйте ещё раз:")
+    if d.get("next") == "adjust" and is_admin_user(m.from_user):
+        await state.set_state(St.adjust)
+        await state.update_data(uid=u["id"])
+        return await m.answer(f"Пользователь <code>{u['id']}</code>. Введите сумму ⭐: «5» — выдать, «-5» — списать:",
+                              reply_markup=K([[("❌ Отмена", "a:menu")]]))
+    await state.clear()
+    text, kb = await user_card(u["id"], is_admin_user(m.from_user))
+    await m.answer(text, reply_markup=kb)
+
+
+@mod.callback_query(F.data.startswith("a:ub:"))
+async def a_ub(c: CallbackQuery):
+    uid = int(c.data[5:])
+    u = await fetchone("select banned, username from users where id=?", (uid,))
+    if not u or (uid in ADMINS):
+        return await c.answer("Нельзя", show_alert=True)
+    new = 0 if u["banned"] else 1
+    await run("update users set banned=? where id=?", (new, uid))
+    (BANNED.add if new else BANNED.discard)(uid)
+    await log("Бан" if new else "Разбан", uid, f"решил {c.from_user.id}", important=True)
+    await c.answer("Готово")
+    text, kb = await user_card(uid, is_admin_user(c.from_user))
+    await edit(c, text, kb)
+
+
+@mod.callback_query(F.data.startswith("a:ul:"))
+async def a_ul(c: CallbackQuery):
+    await c.answer()
+    uid = int(c.data[5:])
+    rows = await fetchall("select * from logs where user_id=? order by id desc limit 30", (uid,))
+    await c.message.answer(f"📜 <b>Логи {uid}</b>\n\n" + fmt_logs(rows))
+
+
+@adm.callback_query(F.data == "a:give")
+async def a_give(c: CallbackQuery, state: FSMContext):
+    await c.answer()
+    await state.set_state(St.finduser)
+    await state.update_data(next="adjust")
+    await c.message.answer("💰 Выдать баланс. Отправьте ID или @username пользователя:", reply_markup=K([[("❌ Отмена", "a:menu")]]))
+
+
+@adm.callback_query(F.data.startswith("a:ua:"))
+async def a_ua(c: CallbackQuery, state: FSMContext):
+    await c.answer()
+    await state.set_state(St.adjust)
+    await state.update_data(uid=int(c.data[5:]))
+    await c.message.answer("Введите сумму ⭐: «5» — выдать, «-5» — списать:", reply_markup=K([[("❌ Отмена", "a:menu")]]))
+
+
+@adm.message(St.adjust)
+async def a_ua_save(m: Message, state: FSMContext):
+    uid = (await state.get_data())["uid"]
+    try:
+        delta = parse(m.text)
+    except Exception:
+        return await m.answer("Нужно число")
+    delta = max(delta, -max(await balance_of(uid), 0))
+    await run("update users set balance=balance+? where id=?", (delta, uid))
+    await ledger(uid, "admin", delta)
+    await log("Баланс изменён админом", uid, f"{'+' if delta >= 0 else ''}{fmt(delta)} ⭐", important=True)
+    await state.clear()
+    try:
+        if delta > 0:
+            await m.bot.send_message(uid, bold(f"🎁 Вам начислено {fmt(delta)} ⭐ администратором!"))
+    except Exception:
+        pass
+    text, kb = await user_card(uid, True)
+    await m.answer("✅ Готово\n\n" + text, reply_markup=kb)
+
+
+@adm.callback_query(F.data == "a:logs")
+async def a_logs(c: CallbackQuery):
+    await c.answer()
+    rows = await fetchall("select * from logs order by id desc limit 30")
+    await edit(c, "📜 <b>Последние события (МСК)</b>\n\n" + fmt_logs(rows), K([[("🔄 Обновить", "a:logs")], BACK]))
+
+
+@adm.callback_query(F.data == "a:stats")
+async def a_stats(c: CallbackQuery):
+    await c.answer()
+    u = await fetchone("select count(*) n, coalesce(sum(balance),0) b, coalesce(sum(tasks_done),0) t, "
+                       "coalesce(sum(verified),0) v, coalesce(sum(banned),0) bn, coalesce(sum(is_premium),0) p from users")
+    p = await fetchone("select count(*) n, coalesce(sum(amount),0) s from withdrawals where status='pending'")
+    d = await fetchone("select coalesce(sum(amount),0) s from withdrawals where status='paid'")
+    r = await fetchone("select count(*) n, coalesce(avg(stars),0) a from reviews")
+    sp = (await fetchone("select count(*) n from submissions where status='pending'"))["n"]
+    await edit(c, f"📊 <b>Статистика</b>\n\n👥 Пользователей: {u['n']} (прошли вход: {u['v']}, Premium: {u['p']}, бан: {u['bn']})\n"
+                  f"💰 Сумма балансов: {fmt(u['b'])} ⭐\n✅ Выполнено заданий: {u['t']}\n📸 Заявок на проверке: {sp}\n"
+                  f"⏳ Выводов в ожидании: {p['n']} ({fmt(p['s'])} ⭐)\n💸 Выплачено всего: {fmt(d['s'])} ⭐\n"
+                  f"⭐ Отзывов: {r['n']}, средняя оценка: {r['a']:.2f}", K([BACK]))
+
+
+# ── Модераторы ──
+@adm.callback_query(F.data == "a:mods")
+async def a_mods(c: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await c.answer()
+    rows = await fetchall("select * from mods order by id")
+    kb = [[(f"🗑 {'@' + r['username'] if r['username'] else r['user_id']}", f"a:mdel:{r['id']}")] for r in rows]
+    await edit(c, "👮 <b>Модераторы</b>\nМодератор проверяет скриншоты, заявки на вывод и может банить пользователей.",
+               K(kb + [[("➕ Назначить модератора", "a:madd")], BACK]))
+
+
+@adm.callback_query(F.data == "a:madd")
+async def a_madd(c: CallbackQuery, state: FSMContext):
+    await c.answer()
+    await state.set_state(St.mods)
+    await c.message.answer("Отправьте @username или ID нового модератора:", reply_markup=K([[("❌ Отмена", "a:menu")]]))
+
+
+@adm.message(St.mods)
+async def a_madd_save(m: Message, state: FSMContext):
+    q = (m.text or "").strip().lstrip("@")
+    if not q:
+        return await m.answer("Отправьте @username или ID")
+    uid, uname = None, None
+    if q.isdigit():
+        uid = int(q)
+        r = await fetchone("select username from users where id=?", (uid,))
+        uname = r["username"] if r else None
+    else:
+        uname = q
+        r = await fetchone("select id from users where lower(username)=?", (q.lower(),))
+        uid = r["id"] if r else None
+    await run("insert into mods(user_id,username,added) values(?,?,?)", (uid, uname, int(time.time())))
+    await load_mods()
+    await log("Назначен модератор", uid, f"@{esc(uname or '—')}", important=True)
+    await state.clear()
+    if uid:
+        try:
+            await m.bot.send_message(uid, bold("🛡 Вас назначили модератором!\nОткройте панель командой /mod"))
+        except Exception:
+            pass
+    await m.answer("✅ Модератор назначен" + ("" if uid else " (id определится, когда он напишет боту)"),
+                   reply_markup=K([[("👮 К модераторам", "a:mods")], BACK]))
+
+
+@adm.callback_query(F.data.startswith("a:mdel:"))
+async def a_mdel(c: CallbackQuery, state: FSMContext):
+    await run("delete from mods where id=?", (int(c.data[7:]),))
+    await load_mods()
+    await a_mods(c, state)
+
+
+# ═════════════════════════ Админ: тексты, медиа, стиль ═════════════════════════
+@adm.callback_query(F.data == "a:texts")
+async def a_texts(c: CallbackQuery):
+    await c.answer()
+    items = [(v[0], f"a:t:{k}") for k, v in SCREENS.items()]
+    rows = [items[i:i + 2] for i in range(0, len(items), 2)]
+    await edit(c, "📝 <b>Тексты и медиа</b>\nВыберите экран:", K(rows + [BACK]))
+
+
+@adm.callback_query(F.data.startswith("a:t:"))
+async def a_text_card(c: CallbackQuery):
+    await c.answer()
+    k = c.data[4:]
+    mt, _ = get_media(k)
+    rows = [[("✏️ Текст", f"a:te:{k}"), ("🎨 Оформление", f"a:sty:{k}")]]
+    if k not in NO_MEDIA:
+        rows.append([("🖼 Фото / видео / гиф", f"a:tm:{k}"), ("🗑 Убрать медиа", f"a:tmd:{k}")])
+    rows += [[("♻️ Сбросить текст", f"a:tr:{k}"), ("👁 Предпросмотр", f"a:tv:{k}")], [("⬅️ Назад", "a:texts")]]
+    await edit(c, f"<b>{SCREENS[k][0]}</b>\nМедиа: {mt or 'нет'}", K(rows))
+
+
+@adm.callback_query(F.data.startswith("a:te:"))
+async def a_te(c: CallbackQuery, state: FSMContext):
+    await c.answer()
+    k = c.data[5:]
+    await state.set_state(St.text)
+    await state.update_data(key=k)
+    vars_ = ", ".join("{" + v + "}" for v in dict.fromkeys(re.findall(r"\{(\w+)\}", SCREENS[k][1])))
+    cur = KV.get(f"text:{k}") or SCREENS[k][1]
+    await c.message.answer(
+        "Отправьте новый текст <b>обычным сообщением</b>.\n"
+        "• Первая строка — заголовок, дальше основной текст.\n"
+        "• Строка <code>---</code> отделяет подпись внизу.\n"
+        "• Жирный / курсив / цитаты задаются отдельно в «🎨 Оформление» — в тексте их ставить не нужно.\n"
+        "• Премиум-эмодзи можно вставлять прямо в текст.\n"
+        f"• Переменные: {vars_ or 'нет'}\n\n<b>Сейчас:</b>\n<pre>{esc(cur)}</pre>",
+        reply_markup=K([[("❌ Отмена", "a:menu")]]))
+
+
+@adm.message(St.text)
+async def a_te_save(m: Message, state: FSMContext):
+    k = (await state.get_data())["key"]
+    txt = clean_html(m)
+    if not txt.strip():
+        return await m.answer("Нужен текст")
+    await set_kv(f"text:{k}", txt)
+    await state.clear()
+    await m.answer("✅ Сохранено", reply_markup=K([[("👁 Предпросмотр", f"a:tv:{k}")], [("⬅️ К экрану", f"a:t:{k}")], BACK]))
+
+
+@adm.callback_query(F.data.startswith("a:tm:"))
+async def a_tm(c: CallbackQuery, state: FSMContext):
+    await c.answer()
+    await state.set_state(St.media)
+    await state.update_data(key=c.data[5:])
+    await c.message.answer("Отправьте фото, видео или GIF для этого экрана:", reply_markup=K([[("❌ Отмена", "a:menu")]]))
+
+
+@adm.message(St.media, F.photo | F.video | F.animation)
+async def a_tm_save(m: Message, state: FSMContext):
+    k = (await state.get_data())["key"]
+    mt, fid = extract_media(m)
+    await set_media(k, mt, fid)
+    await state.clear()
+    await m.answer(f"✅ Медиа сохранено ({mt})", reply_markup=K([[("👁 Предпросмотр", f"a:tv:{k}")], [("⬅️ К экрану", f"a:t:{k}")], BACK]))
+
+
+@adm.message(St.media)
+async def a_tm_bad(m: Message):
+    await m.answer("Нужно фото, видео или GIF.")
+
+
+@adm.callback_query(F.data.startswith("a:tmd:"))
+async def a_tmd(c: CallbackQuery):
+    await del_media(c.data[6:])
+    await c.answer("Медиа удалено")
+
+
+@adm.callback_query(F.data.startswith("a:tr:"))
+async def a_tr(c: CallbackQuery):
+    await del_kv(f"text:{c.data[5:]}")
+    await c.answer("Текст сброшен")
+
+
+@adm.callback_query(F.data.startswith("a:tv:"))
+async def a_tv(c: CallbackQuery):
+    await c.answer()
+    k = c.data[5:]
+    await send_screen(c.bot, c.message.chat.id, k, render(k), KB([[B("back", "home")]]))
+
+
+def style_kb(k):
+    def cur(part):
+        return KV.get(f"style_{part}") or DEFAULT_STYLE[part] if k == "_g" else stget(k, part)
+    nm = lambda part: QUOTE_NAMES[cur(part)] if part == "quote" else STYLE_NAMES[cur(part)]
+    rows = [[(f"Заголовок: {nm('title')}", f"a:stc:{k}:title")], [(f"Основной текст: {nm('body')}", f"a:stc:{k}:body")],
+            [(f"Подпись: {nm('footer')}", f"a:stc:{k}:footer")], [(f"Цитата вокруг текста: {nm('quote')}", f"a:stc:{k}:quote")]]
+    rows.append([("👁 Предпросмотр", f"a:tv:{'menu' if k == '_g' else k}")])
+    if k != "_g":
+        rows.append([("♻️ Как по умолчанию", f"a:str:{k}")])
+    rows.append([("⬅️ Назад", "a:menu" if k == "_g" else f"a:t:{k}")])
+    return K(rows)
+
+
+@adm.callback_query(F.data.startswith("a:sty:"))
+async def a_sty(c: CallbackQuery):
+    await c.answer()
+    k = c.data[6:]
+    head = "🎨 <b>Стиль по умолчанию</b> (для всех экранов)" if k == "_g" else f"🎨 <b>Оформление: {SCREENS[k][0]}</b>"
+    await edit(c, head + "\nОформление применяется к тексту автоматически, поэтому ничего не ломается.", style_kb(k))
+
+
+@adm.callback_query(F.data.startswith("a:stc:"))
+async def a_stc(c: CallbackQuery):
+    _, _, k, part = c.data.split(":")
+    cycle = ["0", "1", "2"] if part == "quote" else STYLE_CYCLE
+    kvk = f"style_{part}" if k == "_g" else f"st:{k}:{part}"
+    cur = (KV.get(kvk) or DEFAULT_STYLE[part]) if k == "_g" else stget(k, part)
+    await set_kv(kvk, cycle[(cycle.index(cur) + 1) % len(cycle)] if cur in cycle else cycle[0])
+    await c.answer("Готово")
+    await a_sty(c.model_copy(update={"data": f"a:sty:{k}"}))
+
+
+@adm.callback_query(F.data.startswith("a:str:"))
+async def a_str(c: CallbackQuery):
+    k = c.data[6:]
+    for p in DEFAULT_STYLE:
+        await del_kv(f"st:{k}:{p}")
+    await c.answer("Сброшено")
+    await a_sty(c.model_copy(update={"data": f"a:sty:{k}"}))
+
+
+# ═════════════════════════ Админ: кнопки ═════════════════════════
+@adm.callback_query(F.data == "a:btns")
+async def a_btns(c: CallbackQuery):
+    await c.answer()
+    items = [(KV.get(f"btn:{k}") or v, f"a:b:{k}") for k, v in BUTTONS.items() if k not in ("adm", "dyn")]
+    rows = [items[i:i + 2] for i in range(0, len(items), 2)]
+    rows.append([("🔵 Все синие", "a:ball:primary"), ("🟢 Все зелёные", "a:ball:success")])
+    rows.append([("🔴 Все красные", "a:ball:danger"), ("⚪️ Все обычные", "a:ball:default")])
+    await edit(c, "🔘 <b>Кнопки</b>\nВыберите кнопку: можно менять название, премиум-эмодзи и цвет.", K(rows + [BACK]))
+
+
+@adm.callback_query(F.data.startswith("a:ball:"))
+async def a_ball(c: CallbackQuery):
+    for k in BUTTONS:
+        await set_kv(f"bstyle:{k}", c.data[7:])
+    await c.answer("Готово")
+
+
+def bstyle_of(k):
+    return KV.get(f"bstyle:{k}") or DEFAULT_BSTYLE.get(k, "primary")
+
+
+@adm.callback_query(F.data.startswith("a:b:"))
+async def a_btn_card(c: CallbackQuery):
+    await c.answer()
+    k = c.data[4:]
+    await edit(c, f"<b>Кнопка:</b> {esc(KV.get('btn:' + k) or BUTTONS[k])}\nЦвет: {bstyle_of(k)}\n"
+                  f"Эмодзи ID: {KV.get('bemoji:' + k) or '—'}",
+               K([[("✏️ Название", f"a:be:{k}:label"), ("⭐️ Премиум-эмодзи", f"a:be:{k}:emoji")],
+                  [("🎨 Сменить цвет", f"a:bc:{k}"), ("♻️ Сбросить", f"a:br:{k}")], [("⬅️ Назад", "a:btns")]]))
+
+
+@adm.callback_query(F.data.startswith("a:bc:"))
+async def a_bc(c: CallbackQuery):
+    k = c.data[5:]
+    order = ["primary", "success", "danger", "default"]
+    cur = bstyle_of(k)
+    await set_kv(f"bstyle:{k}", order[(order.index(cur) + 1) % 4] if cur in order else "primary")
+    await c.answer("Цвет изменён")
+    await a_btn_card(c.model_copy(update={"data": f"a:b:{k}"}))
+
+
+@adm.callback_query(F.data.startswith("a:br:"))
+async def a_br(c: CallbackQuery):
+    k = c.data[5:]
+    for p in ("btn", "bstyle", "bemoji"):
+        await del_kv(f"{p}:{k}")
+    await c.answer("Сброшено")
+
+
+@adm.callback_query(F.data.startswith("a:be:"))
+async def a_be(c: CallbackQuery, state: FSMContext):
+    await c.answer()
+    _, _, k, field = c.data.split(":")
+    await state.set_state(St.btn)
+    await state.update_data(key=k, field=field)
+    hint = ("Отправьте новое название. Переменные из текущего названия ({price} {bet} {p} {prize} {n}) сохраняйте."
+            if field == "label" else "Отправьте сообщение с ОДНИМ премиум-эмодзи (или его ID). «-» чтобы убрать.")
+    await c.message.answer(hint, reply_markup=K([[("❌ Отмена", "a:menu")]]))
+
+
+@adm.message(St.btn)
+async def a_be_save(m: Message, state: FSMContext):
+    d = await state.get_data()
+    k, field = d["key"], d["field"]
+    if field == "label":
+        await set_kv(f"btn:{k}", m.text)
+    elif (m.text or "").strip() == "-":
+        await del_kv(f"bemoji:{k}")
+    else:
+        eid = next((e.custom_emoji_id for e in (m.entities or []) if e.type == "custom_emoji"), None)
+        if not eid and (m.text or "").strip().isdigit():
+            eid = m.text.strip()
+        if not eid:
+            return await m.answer("Не нашёл премиум-эмодзи. Отправьте его ещё раз.")
+        await set_kv(f"bemoji:{k}", eid)
+    await state.clear()
+    await m.answer("✅ Сохранено", reply_markup=K([[("⬅️ К кнопке", f"a:b:{k}")], BACK]))
+
+
+# ═════════════════════════ Админ: задания ═════════════════════════
+KIND_NAMES = {"sub": "📢 подписка", "link": "🔗 ссылка", "manual": "📸 скриншот (ручная проверка)"}
+
+
+@adm.callback_query(F.data == "a:tasks")
+async def a_tasks(c: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await c.answer()
+    rows = [[(f"{'🟢' if t['active'] else '⚪️'} #{t['id']} {plain(t['title'])[:28]} • {fmt(t['reward'])}⭐ {KIND_NAMES.get(t['kind'], '')[:1]}",
+              f"a:task:{t['id']}")] for t in await fetchall("select * from tasks order by id")]
+    await edit(c, "📋 <b>Все задания</b>\nНажмите на задание, чтобы настроить или удалить.", K(rows + [[("➕ Добавить задание", "a:tnew")], BACK]))
+
+
+@adm.callback_query(F.data.startswith("a:task:"))
+async def a_task_card(c: CallbackQuery):
+    await c.answer()
+    i = int(c.data[7:])
+    t = await fetchone("select * from tasks where id=?", (i,))
+    if not t:
+        return
+    extra = ""
+    if t["kind"] == "sub":
+        extra = f"\nУдержание подписки: {t['hold_h']:g} ч.\nШтраф за отписку: {fmt(t['penalty'])} ⭐"
+    rows = [[("✏️ Название", f"a:tf:{i}:title"), ("✏️ Описание", f"a:tf:{i}:descr")], [("💰 Награда", f"a:tf:{i}:reward")]]
+    if t["kind"] == "sub":
+        rows += [[("📢 Канал", f"a:tf:{i}:chat"), ("⏳ Часы подписки", f"a:tf:{i}:hold_h")], [("⚠️ Штраф", f"a:tf:{i}:penalty")]]
+    else:
+        rows.append([("🔗 Ссылка", f"a:tf:{i}:url")])
+    rows += [[("⏯ Вкл/выкл", f"a:tt:{i}"), ("🗑 Удалить", f"a:td:{i}")], [("⬅️ К заданиям", "a:tasks")]]
+    await edit(c, f"<b>#{i}</b> {t['title']}\n{t['descr'] or ''}\n\nТип: {KIND_NAMES.get(t['kind'], t['kind'])}\n"
+                  f"Награда: {fmt(t['reward'])} ⭐\nКанал: {esc(t['chat'] or '—')}\nСсылка: {esc(t['url'] or '—')}{extra}\n"
+                  f"Активно: {'да' if t['active'] else 'нет'}", K(rows))
+
+
+@adm.callback_query(F.data.startswith("a:tt:"))
+async def a_tt(c: CallbackQuery):
+    await run("update tasks set active=1-active where id=?", (int(c.data[5:]),))
+    await c.answer("Готово")
+    await a_task_card(c.model_copy(update={"data": "a:task:" + c.data[5:]}))
+
+
+@adm.callback_query(F.data.startswith("a:td:"))
+async def a_td(c: CallbackQuery, state: FSMContext):
+    i = int(c.data[5:])
+    for tb in ("tasks", "task_done", "task_skip", "submissions"):
+        await run(f"delete from {tb} where " + ("id" if tb == "tasks" else "task_id") + "=?", (i,))
+    await log("Задание удалено", c.from_user.id, f"#{i}")
+    await a_tasks(c, state)
+
+
+@adm.callback_query(F.data.startswith("a:tf:"))
+async def a_tf(c: CallbackQuery, state: FSMContext):
+    await c.answer()
+    _, _, i, f = c.data.split(":")
+    await state.set_state(St.taskedit)
+    await state.update_data(id=int(i), field=f)
+    hints = {"reward": f"Награда в ⭐ (от {S('reward_min')} до {S('reward_max')})", "hold_h": "Сколько часов нужно оставаться подписанным (0 — не требовать)",
+             "penalty": "Штраф за отписку в ⭐ (0 — без штрафа)", "chat": "Канал: @channel или -100123|https://t.me/+invite",
+             "url": "Ссылка («-» убрать)", "title": "Название (премиум-эмодзи можно)", "descr": "Описание (премиум-эмодзи можно)"}
+    await c.message.answer(hints[f], reply_markup=K([[("❌ Отмена", "a:menu")]]))
+
+
+@adm.message(St.taskedit)
+async def a_tf_save(m: Message, state: FSMContext):
+    d = await state.get_data()
+    f = d["field"]
+    try:
+        if f == "reward":
+            v = parse(m.text)
+            if not SN("reward_min") <= v <= SN("reward_max"):
+                return await m.answer(f"Награда должна быть от {S('reward_min')} до {S('reward_max')} ⭐")
+        elif f == "hold_h":
+            v = float(m.text.replace(",", "."))
+        elif f == "penalty":
+            v = parse(m.text)
+        elif f in ("title", "descr"):
+            v = clean_html(m)
+        else:
+            v = None if m.text.strip() == "-" else m.text.strip()
+    except Exception:
+        return await m.answer("Неверный формат, попробуйте ещё раз")
+    await run(f"update tasks set {f}=? where id=?", (v, d["id"]))
+    await state.clear()
+    await m.answer("✅ Сохранено", reply_markup=K([[("⬅️ К заданию", f"a:task:{d['id']}")], BACK]))
+
+
+@adm.callback_query(F.data == "a:tnew")
+async def a_tnew(c: CallbackQuery, state: FSMContext):
+    await c.answer()
+    await state.set_state(St.task)
+    await state.update_data(step="title")
+    await c.message.answer("Название задания (премиум-эмодзи можно):", reply_markup=K([[("❌ Отмена", "a:menu")]]))
+
+
+@adm.callback_query(F.data.startswith("a:tk:"))
+async def a_tk(c: CallbackQuery, state: FSMContext):
+    await c.answer()
+    kind = c.data[5:]
+    await state.update_data(kind=kind, step={"sub": "chat", "manual": "murl"}.get(kind, "url"))
+    await c.message.answer({"sub": "Канал для подписки: <code>@channel</code> или <code>-100123...|https://t.me/+invite</code>\n"
+                                   "(бот должен быть админом канала)",
+                            "manual": "Ссылка, куда нужно перейти (или «-», если ссылки нет):"}.get(kind, "Ссылка для задания:"))
+
+
+async def save_task(m, state, d, **over):
+    d = {**d, **over}
+    await run("insert into tasks(title,descr,reward,kind,chat,url,hold_h,penalty) values(?,?,?,?,?,?,?,?)",
+              (d["title"], d["descr"], d["reward"], d["kind"], d.get("chat"), d.get("url"), d.get("hold_h", 0), d.get("penalty", 0)))
+    await state.clear()
+    await m.answer("✅ Задание добавлено", reply_markup=K([[("📋 К заданиям", "a:tasks")], BACK]))
+
+
+@adm.message(St.task)
+async def a_task_flow(m: Message, state: FSMContext):
+    d = await state.get_data()
+    step = d["step"]
+    if step == "title":
+        await state.update_data(title=clean_html(m), step="descr")
+        await m.answer("Описание («-» без описания):")
+    elif step == "descr":
+        await state.update_data(descr=None if (m.text or "").strip() == "-" else clean_html(m), step="reward")
+        await m.answer(f"Награда в ⭐ (от {S('reward_min')} до {S('reward_max')}):")
+    elif step == "reward":
+        try:
+            v = parse(m.text)
+        except Exception:
+            return await m.answer("Нужно число")
+        if not SN("reward_min") <= v <= SN("reward_max"):
+            return await m.answer(f"Награда должна быть от {S('reward_min')} до {S('reward_max')} ⭐")
+        await state.update_data(reward=v, step="kind")
+        await m.answer("Тип задания:", reply_markup=K([[("📢 Подписка (автопроверка)", "a:tk:sub")], [("🔗 Переход по ссылке", "a:tk:link")],
+                                                       [("📸 Скриншот (ручная проверка)", "a:tk:manual")]]))
+    elif step == "chat":
+        await state.update_data(chat=m.text.strip(), step="hold")
+        await m.answer("Сколько часов нужно оставаться подписанным (0 — не требовать):")
+    elif step == "hold":
+        try:
+            h = float(m.text.replace(",", "."))
+        except Exception:
+            return await m.answer("Нужно число")
+        await state.update_data(hold_h=h, step="penalty")
+        await m.answer("Штраф за отписку до конца срока, ⭐ (0 — без штрафа):")
+    elif step == "penalty":
+        try:
+            p = parse(m.text)
+        except Exception:
+            return await m.answer("Нужно число")
+        await save_task(m, state, d, penalty=p)
+    elif step == "murl":
+        await save_task(m, state, d, url=None if m.text.strip() == "-" else m.text.strip())
+    elif step == "url":
+        await save_task(m, state, d, url=m.text.strip())
+
+
+# ═════════════════════════ Промокоды ═════════════════════════
+async def activate_promo(bot, user, code):
+    code = (code or "").strip().upper()
+    p = await fetchone("select * from promos where code=? and active=1", (code,))
+    if not p or p["used"] >= p["max_act"]:
+        return bold("❌ Промокод недействителен или закончился")
+    cur = await run("insert or ignore into promo_use(code,user_id) values(?,?)", (code, user.id))
+    if cur.rowcount == 0:
+        return bold("ℹ️ Вы уже активировали этот промокод")
+    cur = await run("update promos set used=used+1 where code=? and active=1 and used<max_act", (code,))
+    if cur.rowcount == 0:
+        await run("delete from promo_use where code=? and user_id=?", (code, user.id))
+        return bold("❌ Промокод закончился")
+    await credit(bot, user.id, p["amount"], src="promo")
+    await log("Промокод активирован", user.id, f"{esc(code)} • +{fmt(p['amount'])} ⭐")
+    return bold(f"✅ Промокод активирован: +{fmt(p['amount'])} ⭐ на баланс!")
+
+
+@usr.callback_query(F.data == "promo")
+async def cb_promo(c: CallbackQuery, state: FSMContext):
+    await c.answer()
+    await state.set_state(St.promo)
+    await c.message.answer(render("promo"), reply_markup=KB([[B("cancel", "home")]]))
+
+
+@usr.message(St.promo)
+async def msg_promo(m: Message, state: FSMContext):
+    await state.clear()
+    await m.answer(await activate_promo(m.bot, m.from_user, m.text or ""), reply_markup=menu_kb())
+
+
+# ── создание промокодов: админ и назначенные модераторы ──
+@mod.callback_query(F.data == "a:prm")
+async def a_prm(c: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await c.answer()
+    rows = [[(f"{p['code']} • {fmt(p['amount'])}⭐ • {p['used']}/{p['max_act']}", f"a:prc:{p['code']}")]
+            for p in await fetchall("select * from promos where active=1 order by ts desc limit 20")]
+    await edit(c, "🎟 <b>Промокоды</b>", K(rows + [[("➕ Создать промокод", "a:prn")], BACK]))
+
+
+@mod.callback_query(F.data.startswith("a:prc:"))
+async def a_prc(c: CallbackQuery):
+    await c.answer()
+    p = await fetchone("select * from promos where code=?", (c.data[6:],))
+    if not p:
+        return
+    await edit(c, f"🎟 <code>{esc(p['code'])}</code>\nНаграда: {fmt(p['amount'])} ⭐\nАктиваций: {p['used']}/{p['max_act']}\n"
+                  f"Создал: {p['creator'] or 'админ'}", K([[("🗑 Удалить", f"a:prd:{p['code']}")], [("⬅️ Назад", "a:prm")]]))
+
+
+@mod.callback_query(F.data.startswith("a:prd:"))
+async def a_prd(c: CallbackQuery, state: FSMContext):
+    await run("update promos set active=0 where code=?", (c.data[6:],))
+    await log("Промокод удалён", c.from_user.id, esc(c.data[6:]))
+    await a_prm(c, state)
+
+
+@mod.callback_query(F.data == "a:prn")
+async def a_prn(c: CallbackQuery, state: FSMContext):
+    await c.answer()
+    await state.set_state(St.promonew)
+    await state.update_data(step="code")
+    await c.message.answer("Код промокода (3–32 символа: буквы/цифры) или «-» для случайного:", reply_markup=K([[("❌ Отмена", "a:menu")]]))
+
+
+@mod.message(St.promonew)
+async def a_prn_flow(m: Message, state: FSMContext):
+    d = await state.get_data()
+    step, txt = d["step"], (m.text or "").strip()
+    if step == "code":
+        code = secrets.token_hex(4).upper() if txt == "-" else txt.upper()
+        if not re.fullmatch(r"[A-Z0-9_А-Я]{3,32}", code):
+            return await m.answer("Только буквы, цифры и _ (3–32 символа). Попробуйте ещё раз:")
+        if await fetchone("select 1 from promos where code=?", (code,)):
+            return await m.answer("Такой промокод уже есть. Введите другой:")
+        await state.update_data(code=code, step="amount")
+        return await m.answer("Сколько ⭐ получит каждый, кто активирует:")
+    if step == "amount":
+        try:
+            await state.update_data(amount=parse(txt), step="acts")
+        except Exception:
+            return await m.answer("Нужно число")
+        return await m.answer("Сколько активаций:")
+    try:
+        n = int(txt)
+        assert n > 0
+    except Exception:
+        return await m.answer("Нужно целое число > 0")
+    total = d["amount"] * n
+    if not is_admin_user(m.from_user) and total > SN("promo_mod_max"):
+        return await m.answer(f"Лимит модератора на один промокод — {S('promo_mod_max')} ⭐ суммарно (у вас {fmt(total)}). "
+                              "Уменьшите количество активаций:")
+    await run("insert into promos(code,amount,max_act,creator,ts) values(?,?,?,?,?)",
+              (d["code"], d["amount"], n, 0 if is_admin_user(m.from_user) else m.from_user.id, int(time.time())))
+    await log("Промокод создан", m.from_user.id, f"{esc(d['code'])} • {n} × {fmt(d['amount'])} ⭐", important=not is_admin_user(m.from_user))
+    await state.clear()
+    await m.answer(f"✅ Промокод <code>{esc(d['code'])}</code> создан: {n} × {fmt(d['amount'])} ⭐", reply_markup=K([[("🎟 К промокодам", "a:prm")], BACK]))
+
+
+# ═════════════════════════ Админ: розыгрыши ═════════════════════════
+@adm.callback_query(F.data == "a:gws")
+async def a_gws(c: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await c.answer()
+    rows = [[(f"#{g['id']} {plain(g['title'])} • {fmt(g['prize'])}⭐", f"a:gw:{g['id']}")]
+            for g in await fetchall("select * from giveaways where status='active'")]
+    await edit(c, "🎉 <b>Активные розыгрыши</b>", K(rows + [[("➕ Создать", "a:gwnew")], BACK]))
+
+
+@adm.callback_query(F.data.startswith("a:gw:"))
+async def a_gw_card(c: CallbackQuery):
+    await c.answer()
+    g = await fetchone("select * from giveaways where id=?", (int(c.data[5:]),))
+    n = (await fetchone("select count(*) n from gw_members where gw_id=?", (g["id"],)))["n"]
+    await edit(c, gw_text(g, n), K([[("🏁 Завершить сейчас", f"a:gwf:{g['id']}"), ("🗑 Удалить", f"a:gwd:{g['id']}")], [("⬅️ Назад", "a:gws")]]))
+
+
+@adm.callback_query(F.data.startswith("a:gwf:"))
+async def a_gwf(c: CallbackQuery, state: FSMContext):
+    n = await finish_gw(c.bot, int(c.data[6:]))
+    await c.answer(f"Победителей: {n}", show_alert=True)
+    await a_gws(c, state)
+
+
+@adm.callback_query(F.data.startswith("a:gwd:"))
+async def a_gwd(c: CallbackQuery, state: FSMContext):
+    i = int(c.data[6:])
+    await run("delete from giveaways where id=?", (i,))
+    await run("delete from gw_members where gw_id=?", (i,))
+    await a_gws(c, state)
+
+
+GW_STEPS = [
+    ("title", "Название розыгрыша (премиум-эмодзи можно):"),
+    ("prize", "Приз каждому победителю, ⭐:"),
+    ("winners", "Сколько победителей:"),
+    ("hours", "Через сколько часов завершить (можно 0.5):"),
+    ("chats", "Обязательные подписки — по одной в строке (<code>@channel</code> или <code>-100..|https://t.me/+inv</code>). «-» — без подписок:"),
+    ("min_tasks", "Мин. выполненных заданий для участия (0 — нет):"),
+    ("min_refs", "Мин. приглашённых друзей для участия (0 — нет):"),
+]
+
+
+@adm.callback_query(F.data == "a:gwnew")
+async def a_gwnew(c: CallbackQuery, state: FSMContext):
+    await c.answer()
+    await state.set_state(St.gw)
+    await state.update_data(i=0, vals={})
+    await c.message.answer(GW_STEPS[0][1], reply_markup=K([[("❌ Отмена", "a:menu")]]))
+
+
+@adm.message(St.gw)
+async def a_gw_flow(m: Message, state: FSMContext):
+    d = await state.get_data()
+    i, vals = d["i"], d["vals"]
+    key = GW_STEPS[i][0]
+    try:
+        if key == "title":
+            vals[key] = clean_html(m)
+        elif key == "prize":
+            vals[key] = parse(m.text)
+        elif key in ("winners", "min_tasks", "min_refs"):
+            vals[key] = int(m.text)
+        elif key == "hours":
+            vals["end_ts"] = int(time.time() + float(m.text.replace(",", ".")) * 3600)
+        elif key == "chats":
+            vals[key] = "" if m.text.strip() == "-" else "\n".join(x.strip() for x in m.text.splitlines() if x.strip())
+    except Exception:
+        return await m.answer("Неверный формат, попробуйте ещё раз")
+    i += 1
+    if i < len(GW_STEPS):
+        await state.update_data(i=i, vals=vals)
+        return await m.answer(GW_STEPS[i][1])
+    await run("insert into giveaways(title,prize,winners,end_ts,chats,min_tasks,min_refs) values(?,?,?,?,?,?,?)",
+              (vals["title"], vals["prize"], vals["winners"], vals["end_ts"], vals["chats"], vals["min_tasks"], vals["min_refs"]))
+    await state.clear()
+    await m.answer("✅ Розыгрыш создан и виден пользователям", reply_markup=K([[("🎉 К розыгрышам", "a:gws")], BACK]))
+
+
+# ═════════════════════════ Админ: кейсы ═════════════════════════
+async def case_view(cid):
+    cs = await fetchone("select * from cases where id=?", (cid,))
+    items = await fetchall("select * from case_items where case_id=? order by weight desc", (cid,))
+    tot = sum(i["weight"] for i in items) or 1
+    ev = sum(i["value"] * i["weight"] for i in items) / tot
+    lines = [f"• {i['title']} — {pct(i['weight'], tot)}% ({item_value_text(i)})" for i in items] or ["— призов нет —"]
+    warn_ = "" if abs(tot - 100) < 0.01 else f"\n⚠️ Сумма шансов {tot:g}% — шансы нормализуются до 100%"
+    text = (f"<b>#{cid} {cs['title']}</b> {'🟢' if cs['active'] else '⚪️'}\nЦена: {fmt(cs['price'])} ⭐\n"
+            f"Средний выигрыш: {fmt(int(ev))} ⭐ ({ev / max(cs['price'], 1) * 100:.0f}% от цены){warn_}\n"
+            f"Описание: {'есть' if KV.get(f'cdesc:{cid}') else 'нет'} • Медиа: {get_media(f'case_{cid}')[0] or 'нет'}\n\n" + "\n".join(lines))
+    kb = K([[("✏️ Название", f"a:cf:{cid}:title"), ("💰 Цена", f"a:cf:{cid}:price")],
+            [("📝 Описание", f"a:cf:{cid}:descr"), ("🖼 Фото / видео / гиф", f"a:cf:{cid}:media")],
+            [("➕ Приз", f"a:ci:{cid}"), ("🎯 Призы", f"a:cil:{cid}")],
+            [("⏯ Вкл/выкл", f"a:cact:{cid}"), ("🗑 Удалить кейс", f"a:cdel:{cid}")], [("⬅️ Назад", "a:cases")]])
+    return text, kb
+
+
+@adm.callback_query(F.data == "a:cases")
+async def a_cases(c: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await c.answer()
+    rows = [[(f"{'🟢' if x['active'] else '⚪️'} #{x['id']} {plain(x['title'])} • {fmt(x['price'])}⭐", f"a:case:{x['id']}")]
+            for x in await fetchall("select * from cases")]
+    await edit(c, "📦 <b>Кейсы</b>", K(rows + [[("➕ Новый кейс", "a:cnew")], BACK]))
+
+
+@adm.callback_query(F.data.startswith("a:case:"))
+async def a_case(c: CallbackQuery):
+    await c.answer()
+    text, kb = await case_view(int(c.data[7:]))
+    await edit(c, text, kb)
+
+
+@adm.callback_query(F.data == "a:cnew")
+async def a_cnew(c: CallbackQuery, state: FSMContext):
+    await c.answer()
+    await state.set_state(St.case)
+    await state.update_data(step="new_title")
+    await c.message.answer("Название кейса (премиум-эмодзи можно):", reply_markup=K([[("❌ Отмена", "a:menu")]]))
+
+
+@adm.callback_query(F.data.startswith("a:cf:"))
+async def a_cf(c: CallbackQuery, state: FSMContext):
+    await c.answer()
+    _, _, cid, f = c.data.split(":")
+    await state.set_state(St.case)
+    await state.update_data(step="edit_" + f, cid=int(cid))
+    hint = {"media": "Отправьте фото, видео или GIF («-» чтобы убрать):", "descr": "Описание кейса («-» чтобы убрать):"}.get(f, "Введите новое значение:")
+    await c.message.answer(hint, reply_markup=K([[("❌ Отмена", "a:menu")]]))
+
+
+@adm.callback_query(F.data.startswith("a:ci:"))
+async def a_ci(c: CallbackQuery, state: FSMContext):
+    await c.answer()
+    await state.set_state(St.case)
+    await state.update_data(step="i_title", cid=int(c.data[5:]))
+    await c.message.answer("Название приза (премиум-эмодзи можно), например «⭐ 3 звезды» или «🧸 Мишка»:", reply_markup=K([[("❌ Отмена", "a:menu")]]))
+
+
+@adm.callback_query(F.data.startswith("a:cik:"))
+async def a_cik(c: CallbackQuery, state: FSMContext):
+    await c.answer()
+    kind = c.data[6:]
+    if kind == "nothing":
+        await state.update_data(kind=kind, value=0, step="i_weight")
+        return await c.message.answer("Шанс выпадения, % (например 3):")
+    await state.update_data(kind=kind, step="i_value")
+    await c.message.answer("Сколько ⭐ на баланс?" if kind == "stars" else "Стоимость подарка в ⭐ (для заявки), например 15:")
+
+
+@adm.callback_query(F.data.startswith("a:cil:"))
+async def a_cil(c: CallbackQuery):
+    await c.answer()
+    cid = int(c.data[6:])
+    rows = [[(f"✏️ {plain(i['title'])}", f"a:cit:{i['id']}")] for i in await fetchall("select * from case_items where case_id=?", (cid,))]
+    await edit(c, "Выберите приз для редактирования:", K(rows + [[("⬅️ Назад", f"a:case:{cid}")]]))
+
+
+async def item_view(iid):
+    it = await fetchone("select * from case_items where id=?", (iid,))
+    kinds = {"stars": "звёзды на баланс", "gift": "подарок (заявка модератору)", "nothing": "пусто"}
+    text = f"<b>{it['title']}</b>\nТип: {kinds.get(it['kind'], it['kind'])}\nЗначение: {item_value_text(it)}\nШанс (вес): {it['weight']:g}"
+    kb = K([[("✏️ Название", f"a:cie:{iid}:title"), ("🔢 Значение", f"a:cie:{iid}:value")],
+            [("🎯 Шанс", f"a:cie:{iid}:weight"), ("🔄 Тип", f"a:cik2:{iid}")],
+            [("🗑 Удалить приз", f"a:cid:{iid}")], [("⬅️ К кейсу", f"a:case:{it['case_id']}")]])
+    return text, kb
+
+
+@adm.callback_query(F.data.startswith("a:cit:"))
+async def a_cit(c: CallbackQuery):
+    await c.answer()
+    text, kb = await item_view(int(c.data[6:]))
+    await edit(c, text, kb)
+
+
+@adm.callback_query(F.data.startswith("a:cie:"))
+async def a_cie(c: CallbackQuery, state: FSMContext):
+    await c.answer()
+    _, _, iid, f = c.data.split(":")
+    await state.set_state(St.case)
+    await state.update_data(step="ie_" + f, iid=int(iid))
+    await c.message.answer("Введите новое значение:", reply_markup=K([[("❌ Отмена", "a:menu")]]))
+
+
+@adm.callback_query(F.data.startswith("a:cik2:"))
+async def a_cik2(c: CallbackQuery):
+    await c.answer()
+    iid = c.data[7:]
+    await edit(c, "Выберите тип приза:", K([[("⭐ Звёзды", f"a:cikk:{iid}:stars"), ("🧸 Подарок", f"a:cikk:{iid}:gift")],
+                                            [("💨 Ничего", f"a:cikk:{iid}:nothing")], [("⬅️ Назад", f"a:cit:{iid}")]]))
+
+
+@adm.callback_query(F.data.startswith("a:cikk:"))
+async def a_cikk(c: CallbackQuery):
+    _, _, iid, kind = c.data.split(":")
+    await run("update case_items set kind=? where id=?", (kind, int(iid)))
+    await c.answer("Готово")
+    text, kb = await item_view(int(iid))
+    await edit(c, text, kb)
+
+
+@adm.callback_query(F.data.startswith("a:cid:"))
+async def a_cid(c: CallbackQuery):
+    iid = int(c.data[6:])
+    it = await fetchone("select case_id from case_items where id=?", (iid,))
+    await run("delete from case_items where id=?", (iid,))
+    await c.answer("Удалено")
+    if it:
+        await a_cil(c.model_copy(update={"data": f"a:cil:{it['case_id']}"}))
+
+
+@adm.callback_query(F.data.startswith("a:cact:"))
+async def a_cact(c: CallbackQuery):
+    await run("update cases set active=1-active where id=?", (int(c.data[7:]),))
+    await c.answer("Готово")
+    await a_case(c)
+
+
+@adm.callback_query(F.data.startswith("a:cdel:"))
+async def a_cdel(c: CallbackQuery, state: FSMContext):
+    cid = int(c.data[7:])
+    await run("delete from cases where id=?", (cid,))
+    await run("delete from case_items where case_id=?", (cid,))
+    await del_kv(f"cdesc:{cid}")
+    await del_media(f"case_{cid}")
+    await a_cases(c, state)
+
+
+@adm.message(St.case)
+async def a_case_flow(m: Message, state: FSMContext):
+    d = await state.get_data()
+    step, cid = d["step"], d.get("cid")
+    txt = (m.text or "").strip()
+    if step == "new_title":
+        await state.update_data(title=clean_html(m), step="new_price")
+        return await m.answer("Цена кейса в ⭐:")
+    if step in ("new_price", "edit_price"):
+        try:
+            v = parse(m.text)
+        except Exception:
+            return await m.answer("Нужно число")
+        if step == "new_price":
+            cid = (await run("insert into cases(title,price) values(?,?)", (d["title"], v))).lastrowid
+        else:
+            await run("update cases set price=? where id=?", (v, cid))
+    elif step == "edit_title":
+        await run("update cases set title=? where id=?", (clean_html(m), cid))
+    elif step == "edit_descr":
+        if txt == "-":
+            await del_kv(f"cdesc:{cid}")
+        else:
+            await set_kv(f"cdesc:{cid}", clean_html(m))
+    elif step == "edit_media":
+        mt, fid = extract_media(m)
+        if mt:
+            await set_media(f"case_{cid}", mt, fid)
+        elif txt == "-":
+            await del_media(f"case_{cid}")
+        else:
+            return await m.answer("Отправьте фото / видео / GIF или «-»")
+    elif step == "i_title":
+        await state.update_data(title=clean_html(m), step="i_kind")
+        return await m.answer("Тип приза:", reply_markup=K([[("⭐ Звёзды на баланс", "a:cik:stars")], [("🧸 Подарок (заявка модератору)", "a:cik:gift")],
+                                                            [("💨 Ничего", "a:cik:nothing")]]))
+    elif step == "i_value":
+        try:
+            await state.update_data(value=parse(m.text), step="i_weight")
+        except Exception:
+            return await m.answer("Нужно число")
+        return await m.answer("Шанс выпадения, % (например 15):")
+    elif step == "i_weight":
+        try:
+            w = float(m.text.replace(",", "."))
+        except Exception:
+            return await m.answer("Нужно число")
+        await run("insert into case_items(case_id,title,kind,value,weight) values(?,?,?,?,?)", (cid, d["title"], d["kind"], d["value"], w))
+    elif step.startswith("ie_"):
+        f, iid = step[3:], d["iid"]
+        try:
+            if f == "title":
+                await run("update case_items set title=? where id=?", (clean_html(m), iid))
+            elif f == "value":
+                await run("update case_items set value=? where id=?", (parse(m.text), iid))
+            else:
+                await run("update case_items set weight=? where id=?", (float(m.text.replace(",", ".")), iid))
+        except Exception:
+            return await m.answer("Неверный формат")
+        await state.clear()
+        text, kb = await item_view(iid)
+        return await m.answer("✅ Сохранено\n\n" + text, reply_markup=kb)
+    else:
+        return
+    await state.clear()
+    text, kb = await case_view(cid)
+    await m.answer("✅ Сохранено\n\n" + text, reply_markup=kb)
+
+
+async def seed_cases():
+    if (await fetchone("select count(*) n from cases"))["n"]:
+        return
+    data = [
+        ("📦 Кейс за 5 ⭐", 500, [("⭐ 3 звезды", "stars", 300, 80), ("🧸 Мишка", "gift", 1500, 15),
+                                  ("💨 Ничего", "nothing", 0, 3), ("💎 100 звёзд", "stars", 10000, 2)]),
+        ("🎁 Мини-кейс", 100, [("⭐ 0.5 звезды", "stars", 50, 60), ("⭐ 1 звезда", "stars", 100, 30),
+                               ("⭐ 2 звезды", "stars", 200, 9), ("💎 10 звёзд", "stars", 1000, 1)]),
+        ("🔥 Рисковый кейс", 1000, [("💨 Ничего", "nothing", 0, 70), ("⭐ 5 звёзд", "stars", 500, 20),
+                                    ("⭐ 20 звёзд", "stars", 2000, 8), ("💎 200 звёзд", "stars", 20000, 2)]),
+        ("🥇 Золотой кейс", 2500, [("⭐ 10 звёзд", "stars", 1000, 55), ("⭐ 20 звёзд", "stars", 2000, 30),
+                                   ("⭐ 35 звёзд", "stars", 3500, 10), ("🧸 Мишка", "gift", 1500, 4),
+                                   ("👑 250 звёзд", "stars", 25000, 1)]),
+    ]
+    for title, price, items in data:
+        cid = (await run("insert into cases(title,price) values(?,?)", (title, price))).lastrowid
+        for t, k, v, w in items:
+            await run("insert into case_items(case_id,title,kind,value,weight) values(?,?,?,?,?)", (cid, t, k, v, w))
+
+
+# ═════════════════════════ Админ: чеки ═════════════════════════
+@adm.callback_query(F.data == "a:chks")
+async def a_chks(c: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await c.answer()
+    rows = [[(f"{'⭐' if x['kind'] == 'stars' else '🧸'} {fmt(x['amount'])} • {x['used']}/{x['max_act']} • {x['code'][:6]}", f"a:chk:{x['code']}")]
+            for x in await fetchall("select * from checks where creator=0 and active=1 order by rowid desc limit 20")]
+    await edit(c, "🧾 <b>Чеки (созданные админом)</b>", K(rows + [[("➕ Создать чек", "a:cknew")], BACK]))
+
+
+@adm.callback_query(F.data.startswith("a:chk:"))
+async def a_chk(c: CallbackQuery):
+    await c.answer()
+    ch = await fetchone("select * from checks where code=?", (c.data[6:],))
+    if not ch:
+        return
+    link = await check_link(c.bot, ch["code"])
+    await edit(c, f"🧾 {check_value(ch)} × {ch['max_act']} (активировано {ch['used']})\nПароль: {esc(ch['password'] or 'нет')}\n"
+                  f"Картинка: {'да' if ch['photo'] else 'нет'}\n\n<code>{link}</code>",
+               K([[("🗑 Удалить", f"a:ckdel:{ch['code']}")], [("⬅️ Назад", "a:chks")]]))
+
+
+@adm.callback_query(F.data.startswith("a:ckdel:"))
+async def a_ckdel(c: CallbackQuery, state: FSMContext):
+    await run("update checks set active=0 where code=?", (c.data[8:],))
+    await a_chks(c, state)
+
+
+@adm.callback_query(F.data == "a:cknew")
+async def a_cknew(c: CallbackQuery):
+    await c.answer()
+    await edit(c, "Тип чека:", K([[("⭐ Звёзды", "a:ckk:stars"), ("🧸 Мишка", "a:ckk:gift")], BACK]))
+
+
+@adm.callback_query(F.data.startswith("a:ckk:"))
+async def a_ckk(c: CallbackQuery, state: FSMContext):
+    await c.answer()
+    kind = c.data[6:]
+    await state.set_state(St.chk)
+    await state.update_data(kind=kind, step="amount")
+    await c.message.answer("Сколько ⭐ за активацию (например 1):" if kind == "stars" else "Стоимость мишки в ⭐ для заявки (например 15):",
+                           reply_markup=K([[("❌ Отмена", "a:menu")]]))
+
+
+@adm.message(St.chk)
+async def a_chk_flow(m: Message, state: FSMContext):
+    d = await state.get_data()
+    step = d["step"]
+    if step == "amount":
+        try:
+            await state.update_data(amount=parse(m.text), step="acts")
+        except Exception:
+            return await m.answer("Нужно число")
+        await m.answer("Количество активаций:")
+    elif step == "acts":
+        try:
+            n = int(m.text)
+            assert n > 0
+        except Exception:
+            return await m.answer("Нужно целое число > 0")
+        await state.update_data(acts=n, step="pwd")
+        await m.answer("Пароль (или «-» без пароля):")
+    elif step == "pwd":
+        await state.update_data(pwd=None if m.text.strip() == "-" else m.text.strip(), step="photo")
+        await m.answer("Отправьте картинку для чека или «-» без картинки:")
+    elif step == "photo":
+        if m.photo:
+            await state.update_data(photo=m.photo[-1].file_id, step="title")
+        elif (m.text or "").strip() == "-":
+            await state.update_data(photo=None, step="title")
+        else:
+            return await m.answer("Отправьте фото или «-»")
+        await m.answer("Подпись на чеке (премиум-эмодзи можно) или «-»:")
+    elif step == "title":
+        title = None if (m.text or "").strip() == "-" else clean_html(m)
+        code = secrets.token_urlsafe(6)
+        await run("insert into checks(code,creator,kind,amount,max_act,password,photo,title) values(?,?,?,?,?,?,?,?)",
+                  (code, 0, d["kind"], d["amount"], d["acts"], d["pwd"], d["photo"], title))
+        await state.clear()
+        link = await check_link(m.bot, code)
+        await m.answer(f"✅ Чек создан\n\n<code>{link}</code>", reply_markup=K([[("🧾 К чекам", "a:chks")], BACK]))
+
+
+# ═════════════════════════ Админ: настройки ═════════════════════════
+@adm.callback_query(F.data == "a:set")
+async def a_set(c: CallbackQuery):
+    await c.answer()
+    rows = [[(f"{v[0]}: {S(k) or '—'}", f"a:sv:{k}")] for k, v in SETTINGS.items()]
+    await edit(c, "⚙️ <b>Настройки</b> — нажмите, чтобы изменить:", K(rows + [BACK]))
+
+
+@adm.callback_query(F.data.startswith("a:sv:"))
+async def a_sv(c: CallbackQuery, state: FSMContext):
+    await c.answer()
+    k = c.data[5:]
+    await state.set_state(St.setting)
+    await state.update_data(key=k)
+    await c.message.answer(f"{SETTINGS[k][0]}\nТекущее: {S(k) or '—'}\nВведите новое значение:", reply_markup=K([[("❌ Отмена", "a:menu")]]))
+
+
+def valid_setting(k, v):
+    kind = SETTINGS[k][2]
+    if kind == "num":
+        float(v.replace(",", "."))
+        return v.replace(",", ".")
+    if kind == "int":
+        return str(int(float(v.replace(",", "."))))
+    if kind == "bool":
+        assert v in ("0", "1")
+        return v
+    if k == "game_bets":
+        for x in v.split(","):
+            float(x.replace(",", "."))
+        return v.replace(" ", "")
+    if k == "main_channel":
+        assert v.startswith("@") or v.startswith("-100")
+    return v
+
+
+@adm.message(St.setting)
+async def a_sv_save(m: Message, state: FSMContext):
+    k = (await state.get_data())["key"]
+    v = (m.text or "").strip()
+    if v == "-":
+        await del_kv(k)
+    else:
+        try:
+            await set_kv(k, valid_setting(k, v))
+        except Exception:
+            return await m.answer("Неверный формат значения, попробуйте ещё раз")
+    await state.clear()
+    await m.answer("✅ Сохранено", reply_markup=K([[("⚙️ К настройкам", "a:set")], BACK]))
+
+
+# ═════════════════════════ Админ: этапы приключения ═════════════════════════
+STAGE_TYPES = {"fight", "boss", "gift", "riddle", "elf"}
+
+
+def parse_stages(txt):
+    out = []
+    for line in txt.strip().splitlines():
+        if not line.strip():
+            continue
+        p = [x.strip() for x in line.split("|")]
+        if len(p) < 5 or p[0].lower() not in STAGE_TYPES:
+            raise ValueError(line)
+        out.append((p[0].lower(), esc(p[1]), int(round(float(p[2].replace(",", ".")) * 100)),
+                    int(float(p[3].replace("+", "").replace(",", "."))), esc("|".join(p[4:]))))
+    if not out:
+        raise ValueError("пусто")
+    return out
+
+
+def stages_text():
+    return "\n".join(f"{t} | {html.unescape(n)} | {g / 100:g} | {mod_:+d} | {html.unescape(d)}" for t, n, g, mod_, d in STAGES)
+
+
+@adm.callback_query(F.data == "a:stg")
+async def a_stg(c: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await c.answer()
+    await edit(c, "🗺 <b>Этапы приключения</b>\nФормат строки:\n<code>тип | название | прирост множителя | поправка к шансу атаки % | описание</code>\n"
+                  "Типы: <b>fight</b> (бой), <b>boss</b> (финальный бой), <b>gift</b> (выбор подарка), "
+                  "<b>riddle</b> (загадка Деда Мороза), <b>elf</b> (эльф-торговец).\n\n"
+                  f"<pre>{esc(stages_text())}</pre>",
+               K([[("✏️ Изменить этапы", "a:stge")], [("♻️ Вернуть стандартные", "a:stgr")], BACK]))
+
+
+@adm.callback_query(F.data == "a:stge")
+async def a_stge(c: CallbackQuery, state: FSMContext):
+    await c.answer()
+    await state.set_state(St.stages)
+    await c.message.answer("Отправьте все этапы одним сообщением — каждый с новой строки:\n"
+                           "<code>fight | ⛄ Снеговик | 0.5 | +10 | Описание этапа</code>", reply_markup=K([[("❌ Отмена", "a:menu")]]))
+
+
+@adm.message(St.stages)
+async def a_stge_save(m: Message, state: FSMContext):
+    try:
+        new = parse_stages(m.text or "")
+    except Exception:
+        return await m.answer("Неверный формат. Нужно: тип | название | прирост | поправка % | описание (каждый этап с новой строки)")
+    STAGES[:] = new
+    await set_kv("adv_stages", m.text)
+    await state.clear()
+    await m.answer(f"✅ Сохранено этапов: {len(new)}", reply_markup=K([[("🗺 К этапам", "a:stg")], BACK]))
+
+
+@adm.callback_query(F.data == "a:stgr")
+async def a_stgr(c: CallbackQuery, state: FSMContext):
+    await del_kv("adv_stages")
+    STAGES[:] = DEFAULT_STAGES
+    await a_stg(c, state)
+
+
+# ═════════════════════════ Админ: рассылка и посты в канал (с инлайн-кнопками) ═════════════════════════
+SECTIONS = [("📋 Задания", "tasks"), ("👤 Профиль", "profile"), ("💸 Выводы", "withdraw"), ("🎄 Приключение", "game"),
+            ("📦 Кейсы", "cases"), ("🎉 Розыгрыши", "gw"), ("🧾 Чеки", "checks"), ("🆘 Поддержка", "support"), ("🏠 Меню", "home")]
+GO_NAME = {"gw": "giveaways"}
+
+
+def build_markup(btns, channel=False):
+    rows = []
+    for b in btns:
+        kw = {"text": b["t"]}
+        if b["s"] in ("primary", "success", "danger"):
+            kw["style"] = b["s"]
+        if b["k"] == "url":
+            kw["url"] = b["v"]
+        elif b["k"] == "sect":
+            if channel:
+                kw["url"] = f"https://t.me/{BOT_USERNAME}" + ("" if b["v"] == "home" else f"?start=go_{GO_NAME.get(b['v'], b['v'])}")
+            else:
+                kw["callback_data"] = b["v"]
+        else:
+            kw["callback_data"] = b["v"]
+        btn = InlineKeyboardButton(**kw)
+        if b.get("n") or not rows:
+            rows.append([btn])
+        else:
+            rows[-1].append(btn)
+    return InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
+
+
+def post_panel_text(d):
+    where = f"📣 всем пользователям" if d["target"] == "users" else f"📰 в канал {esc(main_channel())}"
+    lines = [f"{i + 1}. {esc(b['t'])} — {({'url': 'ссылка', 'sect': 'раздел бота', 'pop': 'подсказка'})[b['k']]}, цвет: {b['s']}"
+             for i, b in enumerate(d["btns"])]
+    return f"<b>Пост {where}</b>\nКнопок: {len(d['btns'])}\n" + "\n".join(lines)
+
+
+def post_panel_kb():
+    return K([[("➕ Добавить кнопку", "p:add"), ("↩️ Убрать последнюю", "p:del")], [("👁 Предпросмотр", "p:prev")],
+              [("🚀 Отправить", "p:send", "success")], [("❌ Отмена", "a:menu")]])
+
+
+async def start_post(c, state, target):
+    await c.answer()
+    await state.set_state(St.post)
+    await state.update_data(target=target, btns=[], src_chat=None, src_mid=None)
+    await c.message.answer("Отправьте сообщение для " + ("рассылки" if target == "users" else "канала") +
+                           " — текст, фото, видео, GIF, стикер или что угодно. Затем добавите кнопки.",
+                           reply_markup=K([[("❌ Отмена", "a:menu")]]))
+
+
+@adm.callback_query(F.data == "a:bc")
+async def a_bcast(c: CallbackQuery, state: FSMContext):
+    await start_post(c, state, "users")
+
+
+@adm.callback_query(F.data == "a:ch")
+async def a_ch(c: CallbackQuery, state: FSMContext):
+    await start_post(c, state, "channel")
+
+
+@adm.message(St.post)
+async def a_post_content(m: Message, state: FSMContext):
+    await state.update_data(src_chat=m.chat.id, src_mid=m.message_id)
+    d = await state.get_data()
+    await m.answer(post_panel_text(d), reply_markup=post_panel_kb())
+
+
+@adm.callback_query(F.data == "p:del")
+async def p_del(c: CallbackQuery, state: FSMContext):
+    d = await state.get_data()
+    if d.get("btns"):
+        d["btns"].pop()
+        await state.update_data(btns=d["btns"])
+    await c.answer()
+    await edit(c, post_panel_text(d), post_panel_kb())
+
+
+@adm.callback_query(F.data == "p:prev")
+async def p_prev(c: CallbackQuery, state: FSMContext):
+    d = await state.get_data()
+    await c.answer()
+    try:
+        await c.bot.copy_message(c.message.chat.id, d["src_chat"], d["src_mid"], reply_markup=build_markup(d["btns"]))
+    except Exception as e:
+        await c.message.answer(f"Не удалось показать превью: {esc(e)}")
+
+
+@adm.callback_query(F.data == "p:add")
+async def p_add(c: CallbackQuery, state: FSMContext):
+    await c.answer()
+    await state.set_state(St.pbtn)
+    await state.update_data(step="text", cur={})
+    await c.message.answer("Текст кнопки (например «🎁 Забрать подарок»):", reply_markup=K([[("❌ Отмена", "a:menu")]]))
+
+
+@adm.message(St.pbtn)
+async def p_btn_msg(m: Message, state: FSMContext):
+    d = await state.get_data()
+    step, cur = d["step"], d["cur"]
+    if step == "text":
+        cur["t"] = (m.text or "").strip()[:64]
+        if not cur["t"]:
+            return await m.answer("Нужен текст")
+        await state.update_data(cur=cur, step="color")
+        return await m.answer("Выберите цвет кнопки:", reply_markup=K([[("🔵 Синяя", "p:c:primary", "primary"), ("🟢 Зелёная", "p:c:success", "success")],
+                                                                     [("🔴 Красная", "p:c:danger", "danger"), ("⚪️ Обычная", "p:c:default", "default")]]))
+    if step == "url":
+        u = (m.text or "").strip()
+        if not u.startswith(("http://", "https://", "tg://")):
+            return await m.answer("Ссылка должна начинаться с https://")
+        cur.update(k="url", v=u)
+    elif step == "pop":
+        pid = "pop:" + secrets.token_hex(4)
+        await set_kv(pid, (m.text or "").strip()[:190])
+        cur.update(k="pop", v=pid)
+    else:
+        return
+    await state.update_data(cur=cur, step="row")
+    await m.answer("Где разместить кнопку?", reply_markup=K([[("➕ В той же строке", "p:r:same"), ("⬇️ С новой строки", "p:r:new")]]))
+
+
+@adm.callback_query(F.data.startswith("p:c:"))
+async def p_color(c: CallbackQuery, state: FSMContext):
+    await c.answer()
+    d = await state.get_data()
+    d["cur"]["s"] = c.data[4:]
+    await state.update_data(cur=d["cur"], step="kind")
+    await edit(c, "Что будет делать кнопка?", K([[("🔗 Открывать ссылку", "p:k:url")], [("📂 Открывать раздел бота", "p:k:sect")],
+                                                  [("💬 Показывать текст-подсказку", "p:k:pop")]]))
+
+
+@adm.callback_query(F.data.startswith("p:k:"))
+async def p_kind(c: CallbackQuery, state: FSMContext):
+    await c.answer()
+    k = c.data[4:]
+    if k == "sect":
+        items = [(t, f"p:s:{v}") for t, v in SECTIONS]
+        return await edit(c, "Какой раздел открыть?", K([items[i:i + 2] for i in range(0, len(items), 2)]))
+    await state.update_data(step=k)
+    await edit(c, "Отправьте ссылку (https://...):" if k == "url" else "Отправьте текст подсказки (до 190 символов):", None)
+
+
+@adm.callback_query(F.data.startswith("p:s:"))
+async def p_sect(c: CallbackQuery, state: FSMContext):
+    await c.answer()
+    d = await state.get_data()
+    d["cur"].update(k="sect", v=c.data[4:])
+    await state.update_data(cur=d["cur"], step="row")
+    await edit(c, "Где разместить кнопку?", K([[("➕ В той же строке", "p:r:same"), ("⬇️ С новой строки", "p:r:new")]]))
+
+
+@adm.callback_query(F.data.startswith("p:r:"))
+async def p_row(c: CallbackQuery, state: FSMContext):
+    await c.answer()
+    d = await state.get_data()
+    cur = d["cur"]
+    cur["n"] = c.data[4:] == "new"
+    d["btns"].append(cur)
+    await state.set_state(St.post)
+    await state.update_data(btns=d["btns"], cur={}, step=None)
+    await edit(c, post_panel_text(d), post_panel_kb())
+
+
+@adm.callback_query(F.data == "p:send")
+async def p_send(c: CallbackQuery, state: FSMContext):
+    d = await state.get_data()
+    if not d.get("src_mid"):
+        return await c.answer("Сначала отправьте сообщение", show_alert=True)
+    await c.answer("Отправляю…")
+    await state.clear()
+    kb = build_markup(d["btns"], channel=d["target"] == "channel")
+    if d["target"] == "channel":
+        try:
+            await c.bot.copy_message(main_channel(), d["src_chat"], d["src_mid"], reply_markup=kb)
+            await log("Пост в канал", c.from_user.id, esc(main_channel()), important=True)
+            return await c.message.answer(f"✅ Опубликовано в {esc(main_channel())}", reply_markup=K([BACK]))
+        except Exception as e:
+            return await c.message.answer(f"❌ Не удалось опубликовать: {esc(e)}\nБот должен быть админом канала.", reply_markup=K([BACK]))
+    ok = fail = 0
+    for u in await fetchall("select id from users where banned=0"):
+        try:
+            await c.bot.copy_message(u["id"], d["src_chat"], d["src_mid"], reply_markup=kb)
+            ok += 1
+        except Exception:
+            fail += 1
+        await asyncio.sleep(0.05)
+    await log("Рассылка", c.from_user.id, f"доставлено {ok}, ошибок {fail}", important=True)
+    await c.message.answer(f"📣 Готово: доставлено {ok}, ошибок {fail}", reply_markup=K([BACK]))
+
+
+# ═════════════════════════ Фоновые задачи ═════════════════════════
+async def gw_loop(bot):
+    while True:
+        try:
+            for g in await fetchall("select id from giveaways where status='active' and end_ts<=?", (int(time.time()),)):
+                await finish_gw(bot, g["id"])
+        except Exception:
+            logging.exception("gw_loop")
+        await asyncio.sleep(30)
+
+
+async def watch_loop(bot):
+    """Штрафы за отписку: от канала по заданиям (с удержанием) и от главного канала."""
+    while True:
+        try:
+            now = int(time.time())
+            rows = await fetchall(
+                "select td.user_id, td.task_id, td.done_ts, t.chat, t.hold_h, t.penalty, t.title from task_done td "
+                "join tasks t on t.id=td.task_id where td.status='holding' and t.kind='sub' limit 200")
+            for r in rows:
+                member = await member_status(bot, parse_chat(r["chat"])[0], r["user_id"])
+                if member is False:
+                    await run("update task_done set status='penalized' where user_id=? and task_id=?", (r["user_id"], r["task_id"]))
+                    if r["penalty"] > 0:
+                        await debit(r["user_id"], r["penalty"], "penalty")
+                    await log("Отписка до конца срока", r["user_id"], f"задание #{r['task_id']}: штраф {fmt(r['penalty'])} ⭐")
+                    try:
+                        await bot.send_message(r["user_id"], bold(f"⚠️ Вы отписались от канала по заданию «{esc(plain(r['title']))}» раньше срока.\n"
+                                                                  f"Штраф: −{fmt(r['penalty'])} ⭐"))
+                    except Exception:
+                        pass
+                elif now >= r["done_ts"] + r["hold_h"] * 3600:
+                    await run("update task_done set status='ok' where user_id=? and task_id=?", (r["user_id"], r["task_id"]))
+            if S("sub_required") == "1":
+                for u in await fetchall("select id from users where verified=1 and sub_ok=1 order by last_sub_check limit 40"):
+                    await run("update users set last_sub_check=? where id=?", (now, u["id"]))
+                    if u["id"] in staff_ids():
+                        continue
+                    if await member_status(bot, main_channel(), u["id"]) is False:
+                        SUBCACHE.pop(u["id"], None)
+                        await apply_unsub_penalty(bot, u["id"])
+        except Exception:
+            logging.exception("watch_loop")
+        await asyncio.sleep(60)
+
+
+async def main():
+    global DB, BOT, BOT_USERNAME
+    logging.basicConfig(level=logging.INFO)
+    DB = await aiosqlite.connect("bot.db")
+    DB.row_factory = aiosqlite.Row
+    await migrate()
+    for r in await fetchall("select k,v from kv"):
+        KV[r["k"]] = r["v"]
+    if KV.get("admin_id"):
+        ADMINS.add(int(KV["admin_id"]))
+    for r in await fetchall("select id from users where banned=1"):
+        BANNED.add(r["id"])
+    await load_mods()
+    if KV.get("adv_stages"):
+        try:
+            STAGES[:] = parse_stages(KV["adv_stages"])
+        except Exception:
+            pass
+    await seed_cases()
+    bot = Bot(TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML, link_preview_is_disabled=True))
+    BOT = bot
+    BOT_USERNAME = (await bot.me()).username
+    dp = Dispatcher(storage=MemoryStorage())
+    dp.message.outer_middleware(GateMW())
+    dp.callback_query.outer_middleware(GateMW())
+    dp.include_router(mod)
+    dp.include_router(adm)
+    dp.include_router(usr)
+    asyncio.create_task(gw_loop(bot))
+    asyncio.create_task(watch_loop(bot))
+    await bot.delete_webhook(drop_pending_updates=True)
+    await dp.start_polling(bot)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
